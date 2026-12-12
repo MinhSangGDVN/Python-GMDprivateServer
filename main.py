@@ -46,6 +46,7 @@ from gdps.messages_api import router as messages_router
 from gdps.permissions import has_permission
 from gdps.scores_api import router as scores_router
 from gdps.saves_api import router as saves_router
+from gdps.self_update import update_from_core
 from gdps.song_tools_api import router as song_tools_router
 from gdps.social_api import router as social_router
 from gdps.stats_api import router as stats_router
@@ -593,6 +594,14 @@ async def control_panel(request: Request):
           <input type="hidden" name="csrf_token" value="{html.escape(csrf)}">
           <label>Type OVERWRITE to proceed <input name="confirmation" required></label>
           <button type="submit">Migrate old GDPS</button>
+        </form>
+        <h2>Update code from core</h2>
+        <p class="warning">This downloads the latest master branch and overwrites matching code files.
+        Server data, logs, and .env files are preserved. Restart the server after updating.</p>
+        <form method="post" action="/control/update">
+          <input type="hidden" name="csrf_token" value="{html.escape(csrf)}">
+          <label>Type UPDATE to proceed <input name="confirmation" required></label>
+          <button type="submit">Pull latest code</button>
         </form>"""
         if settings.allow_raw_sql:
             owner_controls += f"""
@@ -678,6 +687,36 @@ async def migrate_legacy(request: Request):
     return _page(
         "Migration complete",
         f"<p>Imported {counts['rows']} database rows and copied {counts['files']} asset files.</p>",
+    )
+
+
+@app.post("/control/update")
+async def update_from_core_route(request: Request):
+    account_id, authorized = await _authorized(request, owner_only=True)
+    if not authorized or account_id != settings.owner_account_id:
+        return _page("Access denied", "<p>Only the configured owner may update server code.</p>")
+    form = await _form(request)
+    if not await _valid_csrf(request, form):
+        return _page("Request rejected", "<p>Invalid session token.</p>")
+    if _form_value(form, "confirmation") != "UPDATE":
+        return _page("Update cancelled", "<p>Enter UPDATE exactly to confirm.</p>")
+    try:
+        updated_files = await asyncio.to_thread(update_from_core, ROOT)
+    except Exception:
+        logger.exception("Core code update failed")
+        return _page(
+            "Update failed",
+            "<p>The code update failed. The error was logged; review server logs.</p>",
+        )
+    await request.state.db.execute(
+        "INSERT INTO panel_audit (account_id, action, created_at) VALUES (?, ?, ?)",
+        (account_id, f"update_from_core:{updated_files}", int(time.time())),
+    )
+    await request.state.db.commit()
+    logger.info("Owner account %s updated %s files from core", account_id, updated_files)
+    return _page(
+        "Core update complete",
+        f"<p>Updated {updated_files} file(s). Restart the server to load the new code.</p>",
     )
 
 
@@ -767,4 +806,4 @@ async def dashboard_teapot_page():
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("main:app", host="0.0.0.0", port=8080, reload=False)
+    uvicorn.run("main:app", host="0.0.0.0", port=settings.server_port, reload=False)

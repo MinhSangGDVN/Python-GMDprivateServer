@@ -23,6 +23,23 @@ _CLOUDFLARED_CHECKSUM_ENV = {
     ("Windows", "amd64"): "CLOUDFLARED_SHA256_WINDOWS_AMD64",
     ("Windows", "x86_64"): "CLOUDFLARED_SHA256_WINDOWS_AMD64",
 }
+_DEFAULT_CLOUDFLARED_CHECKSUMS = {
+    "CLOUDFLARED_SHA256_LINUX_AMD64": (
+        "55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef"
+    ),
+    "CLOUDFLARED_SHA256_LINUX_ARM64": (
+        "113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373"
+    ),
+    "CLOUDFLARED_SHA256_DARWIN_AMD64": (
+        "09d1bf18ac1659e14d008e4111be2e312b0227173ace39f96219c8e1fa3bf5a7"
+    ),
+    "CLOUDFLARED_SHA256_DARWIN_ARM64": (
+        "898c3fbb9660b56c1badc03e9cb978e9c503c206dc9ce611126da681de726d60"
+    ),
+    "CLOUDFLARED_SHA256_WINDOWS_AMD64": (
+        "d0e5ea55d46d0d28e5b55029f5a960b08751594634eb75e43652aeeb0082bcba"
+    ),
+}
 
 
 def _bool(name: str, default: bool = False) -> bool:
@@ -42,6 +59,13 @@ def _integer(name: str, default: int) -> int:
         return int(os.getenv(name, str(default)))
     except ValueError as exc:
         raise RuntimeError(f"{name} must be an integer") from exc
+
+
+def _port(name: str, default: int) -> int:
+    value = _integer(name, default)
+    if not 1 <= value <= 65535:
+        raise RuntimeError(f"{name} must be between 1 and 65535")
+    return value
 
 
 def _integer_list(name: str, default: str) -> tuple[int, ...]:
@@ -89,6 +113,7 @@ class Settings:
     cloudflared_version: str
     cloudflared_sha256: str
     cloudflared_path: Path
+    server_port: int
     migration_source_path: Path | None
     mysql_host: str
     mysql_port: int
@@ -160,11 +185,16 @@ def load_settings() -> Settings:
         raise RuntimeError(
             "CAPTCHA_TYPE must be 0 (off), 1 (hCaptcha), 2 (Turnstile), or 3 (reCAPTCHA)"
         )
+    cloudflared_version = os.getenv(
+        "CLOUDFLARED_VERSION", _DEFAULT_CLOUDFLARED_VERSION
+    ).strip().removeprefix("v")
     cloudflared_sha256 = (
-        os.getenv(platform_checksum_env, "").strip()
-        if platform_checksum_env
-        else ""
+        os.getenv(platform_checksum_env, "").strip() if platform_checksum_env else ""
     ) or os.getenv("CLOUDFLARED_SHA256", "").strip()
+    if not cloudflared_sha256 and cloudflared_version == _DEFAULT_CLOUDFLARED_VERSION:
+        cloudflared_sha256 = _DEFAULT_CLOUDFLARED_CHECKSUMS.get(
+            platform_checksum_env or "", ""
+        )
     return Settings(
         database_path=_path("DATABASE_PATH", "data/gdps.sqlite3"),
         gdps_name=os.getenv("GDPS_NAME", "GDPS").strip() or "GDPS",
@@ -180,11 +210,10 @@ def load_settings() -> Settings:
         gdps_cron_token=os.getenv("GDPS_CRON_TOKEN", "").strip(),
         cloudflared_enabled=_bool("CLOUDFLARED_ENABLED"),
         cloudflared_token=os.getenv("CLOUDFLARED_TOKEN", "").strip(),
-        cloudflared_version=os.getenv(
-            "CLOUDFLARED_VERSION", _DEFAULT_CLOUDFLARED_VERSION
-        ).strip().removeprefix("v"),
+        cloudflared_version=cloudflared_version,
         cloudflared_sha256=cloudflared_sha256.lower(),
         cloudflared_path=_path("CLOUDFLARED_PATH", "data/bin/cloudflared"),
+        server_port=_port("SERVER_PORT", 8080),
         migration_source_path=(
             Path(migration_path).expanduser().resolve() if migration_path else None
         ),

@@ -8,6 +8,7 @@ import os
 import tarfile
 import tempfile
 import time
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -25,6 +26,7 @@ from gdps.captcha import (
     verify_captcha,
 )
 from gdps.migration import _copy_database
+from gdps.self_update import _apply_archive, update_from_core
 from gdps.geometry_dash import gen_multi, gen_solo, gen_solo2, xor_cipher
 from gdps.security import hash_gjp2, hash_password, verify_password
 from gdps.legacy_helpers import (
@@ -151,6 +153,7 @@ class PasswordTests(unittest.TestCase):
             "CLOUDFLARED_VERSION": "2026.12.0",
             "CLOUDFLARED_SHA256_LINUX_AMD64": "a" * 64,
             "CLOUDFLARED_PATH": "data/bin/cloudflared",
+            "SERVER_PORT": "9000",
         }
         with patch.dict(os.environ, environment):
             configured = load_settings()
@@ -172,9 +175,28 @@ class PasswordTests(unittest.TestCase):
         self.assertEqual(configured.cloudflared_version, "2026.12.0")
         self.assertEqual(configured.cloudflared_sha256, "a" * 64)
         self.assertEqual(configured.cloudflared_path, ROOT / "data/bin/cloudflared")
+        self.assertEqual(configured.server_port, 9000)
         example = (ROOT / ".env.example").read_text(encoding="utf-8")
+        self.assertIn("SERVER_PORT=8080\n", example)
         self.assertIn("CLOUDFLARED_PATH=data/bin/cloudflared\n", example)
         self.assertNotIn("CLOUDFLARED_PATH=data/bin/clou\n", example)
+
+    def test_pinned_cloudflared_checksum_and_default_server_port(self):
+        with patch.dict(os.environ, {}, clear=True):
+            configured = load_settings()
+        self.assertEqual(
+            configured.cloudflared_sha256,
+            "55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef",
+        )
+        self.assertEqual(configured.server_port, 8080)
+
+    def test_server_port_must_be_valid(self):
+        for port in ("0", "65536", "not-a-port"):
+            with self.subTest(port=port), patch.dict(
+                os.environ, {"SERVER_PORT": port}, clear=True
+            ):
+                with self.assertRaisesRegex(RuntimeError, "SERVER_PORT"):
+                    load_settings()
 
     def test_download_urls_require_https(self):
         with patch.dict(
@@ -2771,6 +2793,62 @@ class CloudflaredTests(unittest.TestCase):
                 Path(str(binary) + ".sha256").read_text(encoding="ascii").strip(),
                 configured.cloudflared_sha256,
             )
+
+
+class SelfUpdateTests(unittest.TestCase):
+    def test_update_copies_code_but_preserves_runtime_files(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("Python-GMDprivateServer-master/main.py", "updated code")
+            archive.writestr("Python-GMDprivateServer-master/.env", "secret")
+            archive.writestr("Python-GMDprivateServer-master/.ENV", "secret")
+            archive.writestr(
+                "Python-GMDprivateServer-master/data/gdps.sqlite3", "database"
+            )
+            archive.writestr(
+                "Python-GMDprivateServer-master/tools/logs/cplog.txt", "log"
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".env").write_text("keep secret", encoding="utf-8")
+            (root / "data").mkdir()
+            (root / "data/gdps.sqlite3").write_text("keep database", encoding="utf-8")
+            (root / "tools/logs").mkdir(parents=True)
+            (root / "tools/logs/cplog.txt").write_text("keep log", encoding="utf-8")
+
+            with patch(
+                "gdps.self_update.urllib.request.urlopen",
+                return_value=io.BytesIO(buffer.getvalue()),
+            ) as urlopen:
+                updated = update_from_core(root)
+
+            self.assertIn("refs/heads/master.zip", urlopen.call_args.args[0].full_url)
+            self.assertEqual(updated, 1)
+            self.assertEqual((root / "main.py").read_text(encoding="utf-8"), "updated code")
+            self.assertEqual((root / ".env").read_text(encoding="utf-8"), "keep secret")
+            self.assertFalse((root / ".ENV").exists())
+            self.assertEqual(
+                (root / "data/gdps.sqlite3").read_text(encoding="utf-8"),
+                "keep database",
+            )
+            self.assertEqual(
+                (root / "tools/logs/cplog.txt").read_text(encoding="utf-8"),
+                "keep log",
+            )
+
+    def test_update_rejects_archive_path_traversal(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr(
+                "Python-GMDprivateServer-master/../../outside.txt",
+                "outside",
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(RuntimeError, "unexpected path"):
+                _apply_archive(Path(directory), buffer.getvalue())
+            self.assertFalse((Path(directory).parent / "outside.txt").exists())
 
 
 if __name__ == "__main__":

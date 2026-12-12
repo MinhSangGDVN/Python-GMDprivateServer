@@ -23,8 +23,10 @@ are documented below.
    `OWNER_ACCOUNT_ID` for the existing GDPS owner account. On startup,
    an empty or `replace-with...` `SESSION_SECRET` is replaced in `.env` with a
    generated 32-character secret and used immediately.
-4. Start the server with `python main.py`. It listens on port 8080 by default.
-   The console reports the resolved SQLite and `.env` paths on startup.
+4. Set `SERVER_PORT` in `.env` if needed (default `8080`), then start the server
+   with `python main.py`. Configure the Cloudflare Tunnel public hostname's
+   origin service to use `http://localhost:<SERVER_PORT>`. The console reports
+   the resolved SQLite and `.env` paths on startup.
 5. Implemented game endpoints include
    `/accounts/registerGJAccount.php`, `/accounts/loginGJAccount.php`,
    `/getGJUserInfo.php`, `/getGJUsers.php`, `/getGJUserList.php`,
@@ -44,11 +46,13 @@ are documented below.
    `/updateGJDesc.php`, `/deleteGJLevelUser.php`, and `/reportGJLevel.php`.
    Discord callback routes are available under `/tools/bot/discordLink*.php`
    when explicitly enabled in `.env`.
-   The owner panel is at `/control/`; dashboard metrics are at
-   `/control/dashboard`, and authorized moderation logs and leaderboard ban
-   controls are at `/control/moderation`. The legacy-style public activity
-   dashboard, daily history, map packs, gauntlets, and report list are
-   available under `/dashboard/` and `/tools/stats/`. The responsive dashboard
+   The owner panel is at `/control/`; the owner can pull the latest `master`
+   code from the panel's "Update code from core" action. It preserves `.env`,
+   `data/`, and logs; restart the server after a successful update. Dashboard
+   metrics are at `/control/dashboard`, and authorized moderation logs and
+   leaderboard ban controls are at `/control/moderation`. The legacy-style
+   public activity dashboard, daily history, map packs, gauntlets, and report
+   list are available under `/dashboard/` and `/tools/stats/`. The responsive dashboard
    includes server metric cards, recent and monthly upload trends, searchable
    public account and level directories, account registration, and shortcuts to
    common tools. The root `index.html` redirects visitors to `/dashboard/` by
@@ -163,8 +167,9 @@ exposes an owner-only control-panel form that can change or delete database
 data.
 
 To enable Cloudflared, set `CLOUDFLARED_ENABLED=true`, provide a tunnel token,
-and restart. `.env.example` pins release `2026.12.0` and includes the
-official SHA-256 digests for supported Linux, macOS, and Windows architectures.
+and restart. Release `2026.12.0` and its official SHA-256 digests for supported
+Linux, macOS, and Windows architectures are preconfigured; existing `.env` files
+do not need checksum entries for this pinned release.
 The server selects the matching digest, verifies the downloaded release asset,
 and stores the executable at `data/bin/cloudflared`. See the
 [official Cloudflared release](https://github.com/cloudflare/cloudflared/releases/tag/2026.12.0)
