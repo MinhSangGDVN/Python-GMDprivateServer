@@ -600,6 +600,70 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await db.close()
 
+    async def test_2209_level_download_includes_date_fields_for_binary_51(self):
+        import tempfile
+        from pathlib import Path
+
+        from gdps.level_api import download_level
+
+        with tempfile.TemporaryDirectory() as directory:
+            db = await connect(Path(directory) / "gdps.sqlite3")
+            try:
+                await db.execute(
+                    """INSERT INTO levels
+                       (levelID, levelName, levelString, uploadDate, updateDate)
+                       VALUES (8801, '2209 dates', 'level-data', 1710000000, 1710000123)"""
+                )
+                await db.commit()
+                response = await download_level(
+                    await self._request(
+                        db,
+                        {
+                            "levelID": "8801",
+                            "gameVersion": "22",
+                            "binaryVersion": "51",
+                        },
+                    )
+                )
+                self.assertIn(b":62:1710000000:63:1710000123#", response.body)
+
+                legacy_response = await download_level(
+                    await self._request(
+                        db,
+                        {
+                            "levelID": "8801",
+                            "gameVersion": "22",
+                            "binaryVersion": "50",
+                        },
+                    )
+                )
+                self.assertNotIn(b":62:", legacy_response.body)
+            finally:
+                await db.close()
+
+    async def test_download_rejects_level_without_stored_data(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from gdps.level_api import download_level
+
+        with tempfile.TemporaryDirectory() as directory:
+            db = await connect(Path(directory) / "gdps.sqlite3")
+            try:
+                await db.execute(
+                    "INSERT INTO levels (levelID, levelName) VALUES (8802, 'Missing data')"
+                )
+                await db.commit()
+                with patch("gdps.level_api.LEVELS_PATH", Path(directory) / "levels"):
+                    with self.assertLogs("gdps.level_api", level="ERROR"):
+                        response = await download_level(
+                            await self._request(db, {"levelID": "8802", "gameVersion": "22"})
+                        )
+                self.assertEqual(response.body, b"-1")
+            finally:
+                await db.close()
+
     async def test_song_info_discovers_and_caches_missing_songs(self):
         import tempfile
         from pathlib import Path

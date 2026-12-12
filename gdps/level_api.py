@@ -206,6 +206,7 @@ async def download_level(request: Request):
             description = ""
 
     level_path = LEVELS_PATH / str(level_id)
+    level_source = "file" if level_path.is_file() else "database"
     if level_path.is_file():
         try:
             level_string = await asyncio.to_thread(level_path.read_text, encoding="utf-8")
@@ -214,8 +215,21 @@ async def download_level(request: Request):
             return PlainTextResponse("-1")
     else:
         level_string = _text(level, "levelString")
+    if not level_string:
+        logger.error(
+            "Level %s has no stored level data; restore data/levels or levels.levelString",
+            level_id,
+        )
+        return PlainTextResponse("-1")
     if game_version > 18 and level_string.startswith("kS1"):
         level_string = compress_kS1(level_string)
+    if game_version >= 22 and binary_version >= 51:
+        logger.info(
+            "GD 2.209 level download id=%s source=%s wire_bytes=%s",
+            level_id,
+            level_source,
+            len(level_string.encode("utf-8")),
+        )
 
     fields = [
         ("1", level_id), ("2", _text(level, "levelName")), ("3", description),
@@ -238,6 +252,11 @@ async def download_level(request: Request):
         ("52", _text(level, "songIDs")), ("53", _text(level, "sfxIDs")),
         ("57", _number(level, "ts")),
     ]
+    if game_version >= 22 and binary_version >= 51:
+        fields.extend((
+            ("62", _number(level, "uploadDate")),
+            ("63", _number(level, "updateDate")),
+        ))
     response = ":".join(f"{key}:{value}" for key, value in fields)
     if is_daily:
         response += f":41:{feature_id}"

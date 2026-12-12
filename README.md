@@ -173,6 +173,9 @@ old server's SSH host key is verified using a SHA256 fingerprint. On the first
 attempt, verify the displayed fingerprint with your hosting provider before
 entering it in the SFTP fingerprint field. Use HTTPS to submit a SQL dump,
 credentials, or fingerprint; SQL uploads are limited to 50 MiB.
+Level editor payloads are stored in `data/levels/<levelID>`; database-only
+migration may therefore leave levels without playable object data. Use file
+migration as well, or restore the matching level files.
 
 Raw SQLite commands are disabled by default. Enabling `ALLOW_RAW_SQL=true`
 exposes an owner-only control-panel form that can change or delete database
