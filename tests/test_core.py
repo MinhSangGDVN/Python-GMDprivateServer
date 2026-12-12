@@ -550,6 +550,56 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await db.close()
 
+    async def test_level_upload_and_download_preserve_level_string(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from gdps.level_api import download_level, upload_level
+
+        level_string = "1,1,2,3;1,4,5,6:7|8~9)"
+        with tempfile.TemporaryDirectory() as directory:
+            db = await connect(Path(directory) / "gdps.sqlite3")
+            try:
+                await db.execute(
+                    """INSERT INTO accounts (accountID, userName, password, gjp2)
+                       VALUES (77, 'LevelUploader', ?, ?)""",
+                    (
+                        hash_password("level-password"),
+                        hash_gjp2("level-password"),
+                    ),
+                )
+                await db.commit()
+                upload_request = await self._request(
+                    db,
+                    {
+                        "accountID": "77",
+                        "gjp2": self._gjp2("level-password"),
+                        "gameVersion": "22",
+                        "levelName": "Raw payload",
+                        "levelString": level_string,
+                    },
+                )
+                levels_path = Path(directory) / "levels"
+                with patch("gdps.level_api.LEVELS_PATH", levels_path):
+                    upload_response = await upload_level(upload_request)
+                    self.assertNotEqual(upload_response.body, b"-1")
+
+                    download_response = await download_level(
+                        await self._request(
+                            db,
+                            {
+                                "levelID": upload_response.body.decode(),
+                                "gameVersion": "22",
+                            },
+                        )
+                    )
+
+                payload = download_response.body.decode().split("#", 1)[0]
+                self.assertIn(f":4:{level_string}:5:", payload)
+            finally:
+                await db.close()
+
     async def test_song_info_discovers_and_caches_missing_songs(self):
         import tempfile
         from pathlib import Path

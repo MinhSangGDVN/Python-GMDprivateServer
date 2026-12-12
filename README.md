@@ -46,6 +46,11 @@ are documented below.
    `/updateGJDesc.php`, `/deleteGJLevelUser.php`, and `/reportGJLevel.php`.
    Discord callback routes are available under `/tools/bot/discordLink*.php`
    when explicitly enabled in `.env`.
+   GD 2.209-specific endpoints such as `/reportGJContent.php`,
+   `/followGJUser.php`, `/syncGJFollowing.php`, `/getGJSongUsage.php`, and
+   the `adminGet*.php` routes are not implemented and currently return 404;
+   wire-compatible support needs verified request/response captures. The
+   existing `/downloadGJLevel22.php` route serves level data for 2.2 clients.
    The owner panel is at `/control/`; the owner can pull the latest `master`
    code from the panel's "Update code from core" action. It preserves `.env`,
    `data/`, and logs; restart the server after a successful update. Dashboard

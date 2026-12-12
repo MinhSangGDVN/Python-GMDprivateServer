@@ -311,7 +311,7 @@ async def upload_level(request: Request):
     level_name = clean_name(_value(form, "levelName"))
     if not level_name:
         return PlainTextResponse("-1")
-    raw_level = clean_field(_value(form, "levelString"))
+    raw_level = _value(form, "levelString")
     level_bytes = raw_level.encode("utf-8")
     if not level_bytes or len(level_bytes) > 10 * 1024 * 1024:
         return PlainTextResponse("-1")
