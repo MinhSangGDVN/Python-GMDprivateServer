@@ -668,7 +668,6 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         import base64
         import gzip
         import tempfile
-        import zlib
         from pathlib import Path
         from unittest.mock import patch
 
@@ -705,9 +704,8 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 level_start = parts.index("4") + 1
                 level_end = parts.index("5", level_start)
                 level_wire = ":".join(parts[level_start:level_end])
-                unpacked = zlib.decompress(base64.urlsafe_b64decode(level_wire))
-                self.assertEqual(unpacked.decode(), raw_level)
-                self.assertEqual(hashes.split("#", 1)[0], gen_solo(level_wire))
+                self.assertEqual(level_wire, raw_level)
+                self.assertEqual(hashes.split("#", 1)[0], gen_solo(raw_level))
             finally:
                 await db.close()
 

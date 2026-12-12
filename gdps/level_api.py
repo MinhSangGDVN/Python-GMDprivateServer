@@ -244,7 +244,7 @@ async def download_level(request: Request):
             level_id,
         )
         return PlainTextResponse("-1")
-    if game_version > 18 and level_string.startswith(("kS1", "kS38")):
+    if game_version > 18 and level_string.startswith("kS1"):
         level_string = compress_kS1(level_string)
     if game_version >= 22 and binary_version >= 51:
         logger.info(
