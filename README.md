@@ -167,7 +167,9 @@ exposes an owner-only control-panel form that can change or delete database
 data.
 
 To enable Cloudflared, set `CLOUDFLARED_ENABLED=true`, provide a tunnel token,
-and restart. Release `2026.12.0` and its official SHA-256 digests for supported
+and restart. Enabling it downloads the verified binary on startup; if the token
+is missing, the binary is still downloaded and startup reports the missing-token
+error. Release `2026.12.0` and its official SHA-256 digests for supported
 Linux, macOS, and Windows architectures are preconfigured; existing `.env` files
 do not need checksum entries for this pinned release.
 The server selects the matching digest, verifies the downloaded release asset,

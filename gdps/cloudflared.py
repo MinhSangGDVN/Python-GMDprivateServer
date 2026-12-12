@@ -119,9 +119,9 @@ def _sha256(path: Path) -> str:
 async def start_tunnel(settings: Settings) -> asyncio.subprocess.Process | None:
     if not settings.cloudflared_enabled:
         return None
+    await asyncio.to_thread(_download_verified, settings)
     if not settings.cloudflared_token:
         raise RuntimeError("CLOUDFLARED_ENABLED requires CLOUDFLARED_TOKEN")
-    await asyncio.to_thread(_download_verified, settings)
     process = await asyncio.create_subprocess_exec(
         str(_binary_path(settings)),
         "tunnel",

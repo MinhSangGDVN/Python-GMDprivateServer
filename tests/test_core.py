@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 import base64
 import hmac
@@ -18,7 +19,7 @@ import aiosqlite
 from gdps.database import connect
 from gdps.client_ip import get_client_ip
 from gdps.config import ROOT, initialize_session_secret, load_settings, settings
-from gdps.cloudflared import _download_verified
+from gdps.cloudflared import _download_verified, start_tunnel
 from gdps.captcha import (
     _verify,
     captcha_response_field,
@@ -2742,6 +2743,34 @@ class MigrationTests(unittest.TestCase):
 
 
 class CloudflaredTests(unittest.TestCase):
+    def test_enabling_cloudflared_downloads_before_requiring_token(self):
+        payload = b"verified test binary"
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ,
+            {
+                "CLOUDFLARED_ENABLED": "false",
+                "CLOUDFLARED_TOKEN": "",
+                "CLOUDFLARED_PATH": str(Path(directory) / "cloudflared"),
+                "CLOUDFLARED_SHA256": hashlib.sha256(payload).hexdigest(),
+            },
+        ):
+            disabled = load_settings()
+            with patch(
+                "gdps.cloudflared.urllib.request.urlopen",
+                return_value=io.BytesIO(payload),
+            ) as download:
+                self.assertIsNone(asyncio.run(start_tunnel(disabled)))
+                download.assert_not_called()
+
+                os.environ["CLOUDFLARED_ENABLED"] = "true"
+                enabled = load_settings()
+                with self.assertRaisesRegex(
+                    RuntimeError, "CLOUDFLARED_ENABLED requires CLOUDFLARED_TOKEN"
+                ):
+                    asyncio.run(start_tunnel(enabled))
+                download.assert_called_once()
+                self.assertEqual(enabled.cloudflared_path.read_bytes(), payload)
+
     def test_binary_is_written_only_after_checksum_validation(self):
         payload = b"trusted test binary"
         with tempfile.TemporaryDirectory() as directory:
