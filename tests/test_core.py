@@ -664,6 +664,53 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await db.close()
 
+    async def test_2209_download_unwraps_gzip_base64_level_files(self):
+        import base64
+        import gzip
+        import tempfile
+        import zlib
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from gdps.level_api import download_level
+        from gdps.geometry_dash import gen_solo
+
+        raw_level = "kS1serialized-level-data"
+        stored_file = base64.urlsafe_b64encode(gzip.compress(raw_level.encode())).decode()
+        with tempfile.TemporaryDirectory() as directory:
+            db = await connect(Path(directory) / "gdps.sqlite3")
+            try:
+                await db.execute(
+                    "INSERT INTO levels (levelID, levelName) VALUES (8803, 'Gzip data')"
+                )
+                await db.commit()
+                levels_path = Path(directory) / "levels"
+                levels_path.mkdir()
+                (levels_path / "8803").write_text(stored_file, encoding="utf-8")
+                with patch("gdps.level_api.LEVELS_PATH", levels_path):
+                    response = await download_level(
+                        await self._request(
+                            db,
+                            {
+                                "levelID": "8803",
+                                "gameVersion": "22",
+                                "binaryVersion": "51",
+                            },
+                        )
+                    )
+
+                response_text = response.body.decode()
+                fields, hashes = response_text.split("#", 1)
+                parts = fields.split(":")
+                level_start = parts.index("4") + 1
+                level_end = parts.index("5", level_start)
+                level_wire = ":".join(parts[level_start:level_end])
+                unpacked = zlib.decompress(base64.urlsafe_b64decode(level_wire))
+                self.assertEqual(unpacked.decode(), raw_level)
+                self.assertEqual(hashes.split("#", 1)[0], gen_solo(level_wire))
+            finally:
+                await db.close()
+
     async def test_song_info_discovers_and_caches_missing_songs(self):
         import tempfile
         from pathlib import Path

@@ -4,12 +4,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import datetime as dt
+import gzip
+import io
 import ipaddress
 import logging
 import os
 import re
 import tempfile
 import time
+import zlib
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -36,6 +39,7 @@ from .permissions import has_ip_permission
 
 router = APIRouter()
 LEVELS_PATH = ROOT / "data" / "levels"
+MAX_LEVEL_BYTES = 10 * 1024 * 1024
 logger = logging.getLogger(__name__)
 
 
@@ -215,6 +219,25 @@ async def download_level(request: Request):
             return PlainTextResponse("-1")
     else:
         level_string = _text(level, "levelString")
+    if level_string.startswith("H4sI"):
+        try:
+            compressed = decode_urlsafe_base64(level_string)
+            with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stored_level:
+                decompressed = stored_level.read(MAX_LEVEL_BYTES + 1)
+            if len(decompressed) > MAX_LEVEL_BYTES:
+                logger.error("Gzip-wrapped level data exceeds size limit for level %s", level_id)
+                return PlainTextResponse("-1")
+            level_string = decompressed.decode("utf-8")
+        except (
+            OSError,
+            EOFError,
+            UnicodeDecodeError,
+            ValueError,
+            base64.binascii.Error,
+            zlib.error,
+        ):
+            logger.exception("Could not decode gzip-wrapped level data for level %s", level_id)
+            return PlainTextResponse("-1")
     if not level_string:
         logger.error(
             "Level %s has no stored level data; restore data/levels or levels.levelString",
