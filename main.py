@@ -11,6 +11,7 @@ from urllib.parse import parse_qs
 import aiosqlite
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
+from starlette.datastructures import UploadFile
 from starlette.middleware.sessions import SessionMiddleware
 
 
@@ -54,6 +55,7 @@ from gdps.security import hash_gjp2, hash_password, verify_password
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("gdps")
+MAX_SQL_UPLOAD_BYTES = 50 * 1024 * 1024
 
 
 @asynccontextmanager
@@ -586,27 +588,35 @@ async def control_panel(request: Request):
           <button name="operation" value="remove">Remove</button>
         </form>
         <h2>Legacy data migration</h2>
-        <p class="warning"><strong>Warning:</strong> This imports the selected MySQL database and
+        <p class="warning"><strong>Warning:</strong> This imports the selected database and
         overwrites matching levels, account saves, songs, and SFX from the old server. A SQLite
-        backup is created first. SFTP must be able to access the old server's files, and its SSH
+        backup is created before database replacement. SFTP must be able to access the old server's files, and its SSH
         host key must already be trusted by this server. Open this page over HTTPS.</p>
-        <form method="post" action="/control/migrate">
+        <form method="post" action="/control/migrate" enctype="multipart/form-data">
           <input type="hidden" name="csrf_token" value="{html.escape(csrf)}">
-          <h3>Old server MySQL</h3>
-          <label>Host <input name="mysql_host" required autocomplete="off"></label>
-          <label>Port <input name="mysql_port" type="number" min="1" max="65535" value="3306" required></label>
-          <label>Database <input name="mysql_database" required autocomplete="off"></label>
-          <label>Username <input name="mysql_user" required autocomplete="username"></label>
+          <label><input type="checkbox" name="import_database" value="1" checked>
+          Migrate database</label>
+          <h3>Database source</h3>
+          <p>Upload a Quick export SQL file from phpMyAdmin, or leave it empty and enter MySQL login details.</p>
+          <label>phpMyAdmin .sql file <input type="file" name="sql_file" accept=".sql"></label>
+          <p>MySQL connection (only needed when no SQL file is uploaded)</p>
+          <label>Host <input name="mysql_host" autocomplete="off"></label>
+          <label>Port <input name="mysql_port" type="number" min="1" max="65535" value="3306"></label>
+          <label>Database <input name="mysql_database" autocomplete="off"></label>
+          <label>Username <input name="mysql_user" autocomplete="username"></label>
           <label>Password <input name="mysql_password" type="password" autocomplete="new-password"></label>
-          <h3>Old server SFTP</h3>
-          <label>Host <input name="sftp_host" required autocomplete="off"></label>
-          <label>Port <input name="sftp_port" type="number" min="1" max="65535" value="22" required></label>
-          <label>Username <input name="sftp_user" required autocomplete="username"></label>
-          <label>Password <input name="sftp_password" type="password" required autocomplete="new-password"></label>
+          <h3>Old server files</h3>
+          <label><input type="checkbox" name="import_files" value="1" checked>
+          Migrate levels, account saves, songs, and SFX from SFTP</label>
+          <label>SFTP host <input name="sftp_host" autocomplete="off"></label>
+          <label>SFTP port <input name="sftp_port" type="number" min="1" max="65535" value="22"></label>
+          <label>SFTP username <input name="sftp_user" autocomplete="username"></label>
+          <label>SFTP password <input name="sftp_password" type="password" autocomplete="new-password"></label>
           <p>Files are searched in the SFTP home, public_html, htdocs, www, or httpdocs directory.
-          No local migration path is needed.</p>
+          Uncheck either migration option to migrate only the other part. Database migration does not
+          require SFTP, and file migration does not require MySQL credentials.</p>
           <label>Type OVERWRITE to proceed <input name="confirmation" required></label>
-          <button type="submit">Migrate old GDPS</button>
+          <button type="submit">Migrate selected data</button>
         </form>
         <h2>Update code from core</h2>
         <p class="warning">This downloads the latest master branch and overwrites matching code files.
@@ -687,45 +697,96 @@ async def migrate_legacy(request: Request):
     if request.url.scheme != "https":
         return _page(
             "Migration unavailable",
-            "<p>Use an HTTPS connection to submit MySQL and SFTP credentials.</p>",
+            "<p>Use an HTTPS connection to submit migration data or credentials.</p>",
         )
-    form = await _form(request)
+    content_length = request.headers.get("content-length", "")
+    if (
+        not content_length.isdigit()
+        or int(content_length) > MAX_SQL_UPLOAD_BYTES + 2 * 1024 * 1024
+    ):
+        return _page("Migration cancelled", "<p>The upload must be under 50 MiB.</p>")
+    async with request.form(max_files=1, max_fields=30, max_part_size=1024 * 1024) as submitted:
+        upload = submitted.get("sql_file")
+        form = {
+            key: [value]
+            for key, value in submitted.multi_items()
+            if isinstance(value, str)
+        }
+        sql_dump = None
+        if isinstance(upload, UploadFile) and upload.filename:
+            if not upload.filename.lower().endswith(".sql"):
+                return _page(
+                    "Migration cancelled",
+                    "<p>Choose a .sql file exported from phpMyAdmin.</p>",
+                )
+            sql_dump = await upload.read(MAX_SQL_UPLOAD_BYTES + 1)
+            if len(sql_dump) > MAX_SQL_UPLOAD_BYTES:
+                return _page("Migration cancelled", "<p>The SQL file exceeds the 50 MiB limit.</p>")
     if not await _valid_csrf(request, form):
         return _page("Request rejected", "<p>Invalid session token.</p>")
     if _form_value(form, "confirmation") != "OVERWRITE":
         return _page("Migration cancelled", "<p>Enter OVERWRITE exactly to confirm migration.</p>")
+    import_database = _form_value(form, "import_database") == "1"
+    import_files = _form_value(form, "import_files") == "1"
+    if not import_database and not import_files:
+        return _page("Migration cancelled", "<p>Select database migration, file migration, or both.</p>")
+    mysql = None
+    sftp = None
+    if import_database and sql_dump is None:
+        try:
+            mysql_port = int(_form_value(form, "mysql_port"))
+        except ValueError:
+            return _page("Migration cancelled", "<p>Enter a valid MySQL port.</p>")
+        if not 1 <= mysql_port <= 65535:
+            return _page(
+                "Migration cancelled",
+                "<p>The MySQL port must be between 1 and 65535.</p>",
+            )
+        mysql = MySQLCredentials(
+            host=_form_value(form, "mysql_host").strip(),
+            port=mysql_port,
+            user=_form_value(form, "mysql_user").strip(),
+            password=_form_value(form, "mysql_password"),
+            database=_form_value(form, "mysql_database").strip(),
+        )
+    if import_files:
+        try:
+            sftp_port = int(_form_value(form, "sftp_port"))
+        except ValueError:
+            return _page("Migration cancelled", "<p>Enter a valid SFTP port.</p>")
+        if not 1 <= sftp_port <= 65535:
+            return _page(
+                "Migration cancelled",
+                "<p>The SFTP port must be between 1 and 65535.</p>",
+            )
+        sftp = SFTPCredentials(
+            host=_form_value(form, "sftp_host").strip(),
+            port=sftp_port,
+            user=_form_value(form, "sftp_user").strip(),
+            password=_form_value(form, "sftp_password"),
+        )
     try:
-        mysql_port = int(_form_value(form, "mysql_port"))
-        sftp_port = int(_form_value(form, "sftp_port"))
-    except ValueError:
-        return _page("Migration cancelled", "<p>MySQL and SFTP ports must be valid numbers.</p>")
-    if not 1 <= mysql_port <= 65535 or not 1 <= sftp_port <= 65535:
-        return _page("Migration cancelled", "<p>Ports must be between 1 and 65535.</p>")
-    mysql = MySQLCredentials(
-        host=_form_value(form, "mysql_host").strip(),
-        port=mysql_port,
-        user=_form_value(form, "mysql_user").strip(),
-        password=_form_value(form, "mysql_password"),
-        database=_form_value(form, "mysql_database").strip(),
-    )
-    sftp = SFTPCredentials(
-        host=_form_value(form, "sftp_host").strip(),
-        port=sftp_port,
-        user=_form_value(form, "sftp_user").strip(),
-        password=_form_value(form, "sftp_password"),
-    )
-    try:
-        counts = await migrate(mysql, sftp, settings.database_path, ROOT)
+        counts = await migrate(
+            mysql,
+            sftp,
+            settings.database_path,
+            ROOT,
+            sql_dump=sql_dump,
+            import_database=import_database,
+            import_files=import_files,
+        )
     except Exception:
         logger.exception("Legacy data migration failed")
         return _page(
             "Migration failed",
             "<p>The migration failed. The error was logged; review server logs and the pre-migration backup.</p>",
         )
-    return _page(
-        "Migration complete",
-        f"<p>Imported {counts['rows']} database rows and copied {counts['files']} asset files.</p>",
-    )
+    results = []
+    if import_database:
+        results.append(f"Imported {counts['rows']} database rows.")
+    if import_files:
+        results.append(f"Copied {counts['files']} asset files.")
+    return _page("Migration complete", f"<p>{html.escape(' '.join(results))}</p>")
 
 
 @app.post("/control/update")

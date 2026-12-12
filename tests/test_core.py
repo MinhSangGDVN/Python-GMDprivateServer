@@ -31,7 +31,9 @@ from gdps.migration import (
     MySQLCredentials,
     SFTPCredentials,
     _copy_database,
+    _copy_sql_dump,
     _download_tree,
+    _run_migration,
     _stage_assets,
     _webroot,
 )
@@ -2678,6 +2680,105 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
 
 
 class MigrationTests(unittest.TestCase):
+    def test_imports_phpmyadmin_quick_sql_dump(self):
+        dump = b"""-- phpMyAdmin SQL Dump
+/*!40101 SET NAMES utf8mb4 */;
+DROP TABLE IF EXISTS `accounts`;
+CREATE TABLE `accounts` (
+  `accountID` int(11) NOT NULL AUTO_INCREMENT,
+  `userName` varchar(30) NOT NULL,
+  `note` text
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO `accounts` (`accountID`, `userName`, `note`) VALUES
+(3, 'Migrated', 'line\\nquote\\'s'),
+(4, 'Second', NULL);
+ALTER TABLE `accounts`
+  ADD PRIMARY KEY (`accountID`),
+  ADD UNIQUE KEY `userName` (`userName`);
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "database.sqlite3"
+            target = sqlite3.connect(path)
+            target.execute("CREATE TABLE accounts (accountID INTEGER PRIMARY KEY, userName TEXT)")
+            target.execute("INSERT INTO accounts VALUES (1, 'Old')")
+            target.commit()
+            target.close()
+
+            self.assertEqual(_copy_sql_dump(dump, path), 2)
+
+            target = sqlite3.connect(path)
+            try:
+                self.assertEqual(
+                    target.execute(
+                        "SELECT accountID, userName, note FROM accounts ORDER BY accountID"
+                    ).fetchall(),
+                    [(3, "Migrated", "line\nquote's"), (4, "Second", None)],
+                )
+                unique_indexes = [
+                    row[1] for row in target.execute("PRAGMA index_list(accounts)") if row[2]
+                ]
+                self.assertEqual(len(unique_indexes), 1)
+                self.assertEqual(
+                    target.execute("PRAGMA table_info(accounts)").fetchall()[0][5],
+                    1,
+                )
+            finally:
+                target.close()
+
+    def test_file_only_migration_does_not_need_database_credentials(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stage_file = Path("data/levels/42")
+
+            def stage_assets(credentials, stage):
+                target = stage / stage_file
+                target.parent.mkdir(parents=True)
+                target.write_bytes(b"level")
+                return 1
+
+            with patch("gdps.migration._stage_assets", side_effect=stage_assets):
+                result = _run_migration(
+                    None,
+                    SFTPCredentials("old.example", 22, "user", "password"),
+                    root / "data/gdps.sqlite3",
+                    root,
+                    None,
+                    False,
+                    True,
+                )
+
+            self.assertEqual(result, {"rows": 0, "files": 1})
+            self.assertEqual((root / stage_file).read_bytes(), b"level")
+
+    def test_database_only_migration_does_not_need_sftp_credentials(self):
+        dump = b"""CREATE TABLE `accounts` (`accountID` int NOT NULL);
+INSERT INTO `accounts` (`accountID`) VALUES (7);
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = root / "data/gdps.sqlite3"
+            result = _run_migration(
+                None,
+                None,
+                database,
+                root,
+                dump,
+                True,
+                False,
+            )
+            target = sqlite3.connect(database)
+            try:
+                self.assertEqual(
+                    target.execute("SELECT accountID FROM accounts").fetchall(),
+                    [(7,)],
+                )
+            finally:
+                target.close()
+
+            self.assertEqual(result, {"rows": 1, "files": 0})
+            backups = list((root / "data/backups").glob("pre-migration-*.sqlite3"))
+            self.assertEqual(len(backups), 1)
+
     def test_import_replaces_rows_and_preserves_unique_indexes(self):
         columns = [
             {"Field": "accountID", "Type": "int(11)", "Null": "NO", "Default": None, "Key": "PRI"},
