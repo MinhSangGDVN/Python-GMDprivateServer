@@ -675,7 +675,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         from gdps.level_api import download_level
         from gdps.geometry_dash import gen_solo
 
-        raw_level = "kS1serialized-level-data"
+        raw_level = "kS38,1_140_2_140_3_142"
         stored_file = base64.urlsafe_b64encode(gzip.compress(raw_level.encode())).decode()
         with tempfile.TemporaryDirectory() as directory:
             db = await connect(Path(directory) / "gdps.sqlite3")
