@@ -4,13 +4,14 @@ import html
 import secrets
 import time
 import datetime as dt
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode
 
 import aiosqlite
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 
 from .config import settings
+from .dashboard_ui import dashboard_context, dashboard_page, visible_dashboard_link
 from .localization import localized
 from .permissions import has_permission
 
@@ -57,21 +58,23 @@ def _page(title: str, body: str) -> HTMLResponse:
     }.get(title)
     if title_key:
         title = localized(title_key)
-    navigation = (
-        f"<nav><a href='/control/'>{html.escape(localized('homeNavbar'))}</a> | "
-        f"<a href='/control/moderation'>{html.escape(localized('modTools'))}</a> | "
-        f"<a href='/control/'>{_label('accountManagement')}</a> | "
-        f"<a href='/control/logout'>{html.escape(localized('logout'))}</a></nav>"
-    )
-    return HTMLResponse(
-        "<!doctype html><html><head><meta charset='utf-8'>"
-        f"<title>{html.escape(title)}</title>"
-        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-        "<style>body{font:16px system-ui;max-width:1100px;margin:2rem auto;padding:0 1rem}"
-        "nav{margin-bottom:1.5rem}table{border-collapse:collapse;width:100%}"
-        "th,td{border:1px solid #aaa;padding:.4rem;text-align:left}"
-        "input,button{font:inherit;padding:.4rem;margin:.25rem}</style>"
-        f"</head><body>{navigation}<h1>{html.escape(title)}</h1>{body}</body></html>"
+    return dashboard_page(
+        title,
+        body,
+        navigation=(
+            (localized("homeNavbar"), "/dashboard/"),
+            (localized("levels"), "/dashboard/levels.php"),
+            ("Downloads", "/dashboard/downloads"),
+            (localized("accounts"), "/dashboard/accounts.php"),
+            ("Register", "/dashboard/account/register.php"),
+            (localized("dailyTable"), "/dashboard/stats/dailyTable.php"),
+            (localized("packTable"), "/dashboard/stats/packTable.php"),
+            (localized("gauntletTable"), "/dashboard/stats/gauntletTable.php"),
+            ("Gauntlets manager", "/dashboard/gauntlets/manage"),
+            (localized("modTools"), "/control/moderation"),
+            (localized("accountManagement"), "/control/"),
+            (localized("logout"), "/control/logout"),
+        ),
     )
 
 
@@ -110,6 +113,127 @@ def _date(timestamp: int) -> str:
 def _page_number(page: int) -> tuple[int, int]:
     page = min(max(page, 1), 1_000_000)
     return page, (page - 1) * 10
+
+
+def _directory_pagination(path: str, query: str, page: int, pages: int) -> str:
+    links = []
+    if page > 1:
+        href = html.escape(f"{path}?{urlencode({'page': page - 1, 'q': query})}", quote=True)
+        links.append(f"<a class='button' href='{href}'>Previous</a>")
+    links.append(f"<span>Page {page} of {pages}</span>")
+    if page < pages:
+        href = html.escape(f"{path}?{urlencode({'page': page + 1, 'q': query})}", quote=True)
+        links.append(f"<a class='button' href='{href}'>Next</a>")
+    return f"<nav class='pagination' aria-label='Directory pages'>{''.join(links)}</nav>"
+
+
+def _search_pattern(query: str) -> str:
+    escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+@router.get("/dashboard/accounts.php", response_class=HTMLResponse)
+@router.get("/dashboard/accounts", response_class=HTMLResponse)
+async def dashboard_accounts(request: Request, q: str = "", page: int = 1):
+    db: aiosqlite.Connection = request.state.db
+    query = q.strip()[:100]
+    where = ""
+    parameters: tuple[object, ...] = ()
+    if query:
+        where = "WHERE a.userName LIKE ? ESCAPE '\\' OR CAST(a.accountID AS TEXT)=?"
+        parameters = (_search_pattern(query), query)
+    cursor = await db.execute(f"SELECT COUNT(*) FROM accounts a {where}", parameters)
+    total = int((await cursor.fetchone())[0])
+    page_size = 25
+    pages = max(1, (total + page_size - 1) // page_size)
+    page = min(max(page, 1), pages)
+    cursor = await db.execute(
+        f"""SELECT a.accountID, a.userName, a.isActive, a.registerDate
+            FROM accounts a {where}
+            ORDER BY a.accountID DESC LIMIT ? OFFSET ?""",
+        (*parameters, page_size, (page - 1) * page_size),
+    )
+    accounts = await cursor.fetchall()
+    rows = "".join(
+        "<tr>"
+        f"<td>{int(account['accountID'])}</td>"
+        f"<td>{html.escape(str(account['userName']))}</td>"
+        f"<td><span class='status-pill {'active' if account['isActive'] else 'inactive'}'>"
+        f"{'Active' if account['isActive'] else 'Inactive'}</span></td>"
+        f"<td>{_date(int(account['registerDate'] or 0))}</td></tr>"
+        for account in accounts
+    )
+    return _page(
+        "Accounts",
+        f"""<section class="panel">
+        <form class="form-grid" method="get" action="/dashboard/accounts.php">
+        <label for="account-search">Search by username or account ID
+        <input id="account-search" name="q" value="{html.escape(query, quote=True)}"
+        maxlength="100" placeholder="Username or ID"></label>
+        <div class="form-actions"><button type="submit">Search</button>
+        <a class="button" href="/dashboard/account/register.php">Register account</a></div>
+        </form><p>{total:,} accounts</p>
+        <table><thead><tr><th>Account ID</th><th>Username</th><th>Status</th>
+        <th>Registered</th></tr></thead>
+        <tbody>{rows or '<tr><td colspan="4">No accounts found.</td></tr>'}</tbody></table>
+        {_directory_pagination('/dashboard/accounts.php', query, page, pages)}
+        </section>""",
+    )
+
+
+@router.get("/dashboard/levels.php", response_class=HTMLResponse)
+@router.get("/dashboard/levels", response_class=HTMLResponse)
+async def dashboard_levels(request: Request, q: str = "", page: int = 1):
+    db: aiosqlite.Connection = request.state.db
+    query = q.strip()[:100]
+    where = "WHERE l.unlisted=0 AND l.unlisted2=0 AND l.isDeleted=0"
+    parameters: tuple[object, ...] = ()
+    if query:
+        where += " AND (l.levelName LIKE ? ESCAPE '\\' OR "
+        where += "u.userName LIKE ? ESCAPE '\\' OR CAST(l.levelID AS TEXT)=?)"
+        pattern = _search_pattern(query)
+        parameters = (pattern, pattern, query)
+    cursor = await db.execute(
+        f"""SELECT COUNT(*) FROM levels l
+            LEFT JOIN users u ON u.userID=l.userID {where}""",
+        parameters,
+    )
+    total = int((await cursor.fetchone())[0])
+    page_size = 25
+    pages = max(1, (total + page_size - 1) // page_size)
+    page = min(max(page, 1), pages)
+    cursor = await db.execute(
+        f"""SELECT l.levelID, l.levelName, l.starStars, l.coins, l.uploadDate,
+                   u.userName AS creator
+            FROM levels l LEFT JOIN users u ON u.userID=l.userID {where}
+            ORDER BY l.levelID DESC LIMIT ? OFFSET ?""",
+        (*parameters, page_size, (page - 1) * page_size),
+    )
+    levels = await cursor.fetchall()
+    rows = "".join(
+        "<tr>"
+        f"<td>{int(level['levelID'])}</td>"
+        f"<td>{html.escape(str(level['levelName']))}</td>"
+        f"<td>{html.escape(str(level['creator'] or 'Unknown'))}</td>"
+        f"<td>{int(level['starStars'])}</td><td>{int(level['coins'])}</td>"
+        f"<td>{_date(int(level['uploadDate'] or 0))}</td></tr>"
+        for level in levels
+    )
+    return _page(
+        "Levels",
+        f"""<section class="panel">
+        <form class="form-grid" method="get" action="/dashboard/levels.php">
+        <label for="level-search">Search by level name, creator, or ID
+        <input id="level-search" name="q" value="{html.escape(query, quote=True)}"
+        maxlength="100" placeholder="Level, creator, or ID"></label>
+        <div class="form-actions"><button type="submit">Search</button></div>
+        </form><p>{total:,} public levels</p>
+        <table><thead><tr><th>Level ID</th><th>Name</th><th>Creator</th>
+        <th>Stars</th><th>Coins</th><th>Uploaded</th></tr></thead>
+        <tbody>{rows or '<tr><td colspan="6">No public levels found.</td></tr>'}</tbody></table>
+        {_directory_pagination('/dashboard/levels.php', query, page, pages)}
+        </section>""",
+    )
 
 
 async def _level_rows(db: aiosqlite.Connection, level_ids: list[int]):
@@ -226,6 +350,184 @@ async def dashboard_gauntlets(request: Request, page: int = 1):
         <tbody>{''.join(rows) or '<tr><td colspan="3">No gauntlets.</td></tr>'}</tbody></table>
         <p>{html.escape(localized('pageInfo', page, max(1, (total + 9) // 10)))}</p>""",
     )
+
+
+@router.get("/dashboard/downloads", response_class=HTMLResponse)
+async def dashboard_downloads():
+    rows = []
+    missing = []
+    for platform, url, env_name in settings.download_links:
+        if url:
+            target = (
+                f"<a class='button' href='{html.escape(url, quote=True)}'>Download</a>"
+            )
+        else:
+            target = "<span class='download-status'>Not configured</span>"
+            missing.append(env_name)
+        rows.append(
+            f"<li class='download-row'><strong>{html.escape(platform)}</strong>{target}</li>"
+        )
+
+    notice = ""
+    if missing and dashboard_context().get("is_admin", False):
+        variables = ", ".join(html.escape(name) for name in missing)
+        notice = (
+            "<section class='panel notice'><p>Some downloads are not configured. "
+            "As a GDPS admin, add the missing links to the server's <code>.env</code> "
+            f"file: <code>{variables}</code>, then restart the server.</p></section>"
+        )
+    return _page(
+        "Downloads",
+        "<p>Official client and mod-loader downloads for this GDPS.</p>"
+        f"<section class='panel'><ul class='download-list'>{''.join(rows)}</ul></section>"
+        f"{notice}",
+    )
+
+
+async def _gauntlet_manager_access(request: Request) -> tuple[int | None, bool]:
+    account_id = request.session.get("account_id")
+    if not isinstance(account_id, int):
+        return None, False
+    cursor = await request.state.db.execute(
+        "SELECT isActive FROM accounts WHERE accountID=?", (account_id,)
+    )
+    account = await cursor.fetchone()
+    if account is None or not account["isActive"]:
+        request.session.clear()
+        return None, False
+    allowed = account_id > 0 and (
+        account_id == settings.owner_account_id
+        or await has_permission(request.state.db, account_id, "toolGauntletManage")
+    )
+    return account_id, allowed
+
+
+def _gauntlet_csrf(request: Request) -> str:
+    token = request.session.get("csrf_token")
+    if not isinstance(token, str):
+        token = secrets.token_urlsafe(32)
+        request.session["csrf_token"] = token
+    return token
+
+
+@router.get("/dashboard/gauntlets/manage", response_class=HTMLResponse)
+async def gauntlet_manager(request: Request):
+    account_id, allowed = await _gauntlet_manager_access(request)
+    if account_id is None:
+        return RedirectResponse("/dashboard/login/login.php", status_code=303)
+    if not allowed:
+        return _page("Access denied", "<p>Gauntlet management requires admin access.</p>")
+
+    cursor = await request.state.db.execute(
+        "SELECT ID, level1, level2, level3, level4, level5 FROM gauntlets ORDER BY ID"
+    )
+    gauntlets = await cursor.fetchall()
+    csrf = html.escape(_gauntlet_csrf(request), quote=True)
+    listings = []
+    for gauntlet in gauntlets:
+        gauntlet_id = int(gauntlet["ID"])
+        name = GAUNTLET_NAMES[gauntlet_id] if gauntlet_id < len(GAUNTLET_NAMES) else "Unknown"
+        fields = "".join(
+            f"<label for='gauntlet-{gauntlet_id}-level-{slot}'>Level {slot}"
+            f"<input id='gauntlet-{gauntlet_id}-level-{slot}' name='level{slot}' "
+            f"type='number' min='0' max='2147483647' value='{int(gauntlet[f'level{slot}'])}' required></label>"
+            for slot in range(1, 6)
+        )
+        listings.append(
+            f"<form class='panel' method='post' action='/dashboard/gauntlets/manage'>"
+            f"<input type='hidden' name='csrf_token' value='{csrf}'>"
+            f"<input type='hidden' name='gauntlet_id' value='{gauntlet_id}'>"
+            f"<h2>{html.escape(name)} <span class='activity-label'>#{gauntlet_id}</span></h2>"
+            f"<div class='form-grid'>{fields}</div><div class='form-actions'>"
+            "<button name='operation' value='save'>Save changes</button>"
+            "<button name='operation' value='delete' formnovalidate>Delete</button>"
+            "</div></form>"
+        )
+
+    choices = "".join(
+        f"<option value='{gauntlet_id}'>{html.escape(GAUNTLET_NAMES[gauntlet_id])} · {gauntlet_id}</option>"
+        for gauntlet_id in range(1, len(GAUNTLET_NAMES))
+    )
+    new_fields = "".join(
+        f"<label for='new-level-{slot}'>Level {slot}"
+        f"<input id='new-level-{slot}' name='level{slot}' type='number' min='0' "
+        "max='2147483647' value='0' required></label>"
+        for slot in range(1, 6)
+    )
+    create_form = (
+        "<section class='panel'><h2>Add or replace a gauntlet</h2>"
+        "<form method='post' action='/dashboard/gauntlets/manage'>"
+        f"<input type='hidden' name='csrf_token' value='{csrf}'>"
+        "<input type='hidden' name='operation' value='save'>"
+        f"<div class='form-grid'><label for='new-gauntlet-id'>Gauntlet"
+        f"<select id='new-gauntlet-id' name='gauntlet_id' required>{choices}</select></label>"
+        f"{new_fields}</div><button type='submit'>Save gauntlet</button></form></section>"
+    )
+    return _page(
+        "Gauntlets manager",
+        "<p>Manage the five level slots for each game gauntlet.</p>"
+        f"{create_form}{''.join(listings) or '<p>No gauntlets configured.</p>'}",
+    )
+
+
+@router.post("/dashboard/gauntlets/manage", response_class=HTMLResponse)
+async def update_gauntlet(request: Request):
+    account_id, allowed = await _gauntlet_manager_access(request)
+    if account_id is None:
+        return RedirectResponse("/dashboard/login/login.php", status_code=303)
+    if not allowed:
+        return _page("Access denied", "<p>Gauntlet management requires admin access.</p>")
+
+    form = await _form(request)
+    if not await _valid_csrf(request, form):
+        return _page("Request rejected", "<p>Invalid session token.</p>")
+    raw_id = _value(form, "gauntlet_id")
+    if not raw_id.isascii() or not raw_id.isdigit() or len(raw_id) > 2:
+        return _page("Request rejected", "<p>Choose a gauntlet from the available list.</p>")
+    gauntlet_id = int(raw_id)
+    if not 1 <= gauntlet_id < len(GAUNTLET_NAMES):
+        return _page("Request rejected", "<p>Gauntlet ID is out of range.</p>")
+    operation = _value(form, "operation")
+    db: aiosqlite.Connection = request.state.db
+    if operation == "delete":
+        await db.execute("DELETE FROM gauntlets WHERE ID=?", (gauntlet_id,))
+        message = f"delete_gauntlet:{gauntlet_id}"
+    elif operation == "save":
+        values = [_value(form, f"level{slot}") for slot in range(1, 6)]
+        if any(not value.isascii() or not value.isdigit() or len(value) > 10 for value in values):
+            return _page("Request rejected", "<p>Level IDs must be positive integers or zero.</p>")
+        level_ids = [int(value) for value in values]
+        if any(value > 2_147_483_647 for value in level_ids) or not any(level_ids):
+            return _page("Request rejected", "<p>Enter at least one valid level ID.</p>")
+        used_ids = sorted(set(level_id for level_id in level_ids if level_id))
+        placeholders = ",".join("?" for _ in used_ids)
+        cursor = await db.execute(
+            f"SELECT levelID FROM levels WHERE levelID IN ({placeholders})", used_ids
+        )
+        found_ids = {int(row["levelID"]) for row in await cursor.fetchall()}
+        missing_ids = [level_id for level_id in used_ids if level_id not in found_ids]
+        if missing_ids:
+            return _page(
+                "Request rejected",
+                f"<p>Level ID(s) not found: {html.escape(', '.join(map(str, missing_ids)))}</p>",
+            )
+        await db.execute(
+            """INSERT INTO gauntlets (ID, level1, level2, level3, level4, level5)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(ID) DO UPDATE SET level1=excluded.level1,
+                 level2=excluded.level2, level3=excluded.level3,
+                 level4=excluded.level4, level5=excluded.level5""",
+            (gauntlet_id, *level_ids),
+        )
+        message = f"save_gauntlet:{gauntlet_id}"
+    else:
+        return _page("Request rejected", "<p>Unknown gauntlet operation.</p>")
+    await db.execute(
+        "INSERT INTO panel_audit (account_id, action, created_at) VALUES (?, ?, ?)",
+        (account_id, message, int(time.time())),
+    )
+    await db.commit()
+    return RedirectResponse("/dashboard/gauntlets/manage", status_code=303)
 
 
 @router.get("/tools/stats/reportList.php", response_class=HTMLResponse)
@@ -359,7 +661,7 @@ async def dashboard_unlisted_levels(request: Request, page: int = 1):
 async def legacy_dashboard_home(request: Request):
     db: aiosqlite.Connection = request.state.db
     now = int(time.time())
-    daily_rows: list[str] = []
+    daily_counts: list[tuple[str, int]] = []
     for days_ago in range(7, -1, -1):
         start = now - (days_ago + 1) * 86400
         end = now - days_ago * 86400
@@ -368,12 +670,10 @@ async def legacy_dashboard_home(request: Request):
             (start, end),
         )
         label = "Last 24 hours" if days_ago == 0 else f"{days_ago} days ago"
-        daily_rows.append(
-            f"<tr><td>{label}</td><td>{int((await cursor.fetchone())[0])}</td></tr>"
-        )
+        daily_counts.append((label, int((await cursor.fetchone())[0])))
 
     today = dt.date.today()
-    month_rows: list[str] = []
+    monthly_counts: list[tuple[str, int]] = []
     for month_delta in range(11, -1, -1):
         month_index = today.month - 1 - month_delta
         year = today.year + month_index // 12
@@ -387,27 +687,67 @@ async def legacy_dashboard_home(request: Request):
             "SELECT COUNT(*) FROM levels WHERE uploadDate>=? AND uploadDate<?",
             (start, next_start),
         )
-        month_rows.append(
-            f"<tr><td>{dt.date(year, month, 1).strftime('%B %Y')}</td>"
-            f"<td>{int((await cursor.fetchone())[0])}</td></tr>"
+        monthly_counts.append(
+            (dt.date(year, month, 1).strftime("%B %Y"), int((await cursor.fetchone())[0]))
         )
+
+    metrics = []
+    for label, table, condition in (
+        ("Levels", "levels", "WHERE isDeleted=0"),
+        ("Players", "users", ""),
+        ("Accounts", "accounts", ""),
+    ):
+        cursor = await db.execute(f"SELECT COUNT(*) FROM {table} {condition}")
+        metrics.append((label, int((await cursor.fetchone())[0])))
+    metrics.append(("Uploads · 7 days", sum(count for _, count in daily_counts[1:])))
+    metric_cards = "".join(
+        f"<article class='metric-card'><span class='metric-label'>{html.escape(label)}</span>"
+        f"<strong class='metric-value'>{value:,}</strong></article>"
+        for label, value in metrics
+    )
+
+    def activity_bars(values: list[tuple[str, int]]) -> str:
+        maximum = max((count for _, count in values), default=0)
+        return "".join(
+            "<div class='activity-item'>"
+            f"<span class='activity-label'>{html.escape(label)}</span>"
+            f"<div class='activity-track' role='meter' aria-label='{html.escape(label, quote=True)}' "
+            f"aria-valuemin='0' aria-valuemax='{maximum}' aria-valuenow='{count}'>"
+            f"<span style='width:{int(count * 100 / maximum) if maximum else 0}%'></span></div>"
+            f"<strong class='activity-count'>{count:,}</strong></div>"
+            for label, count in values
+        )
+
+    quick_links = (
+        ("Levels", "/dashboard/levels.php", "Browse and search public levels."),
+        ("Downloads", "/dashboard/downloads", "Get clients and mod loaders for this GDPS."),
+        ("Accounts", "/dashboard/accounts.php", "Find registered accounts by username or ID."),
+        ("Register account", "/dashboard/account/register.php", "Create a new Geometry Dash account."),
+        ("Log in", "/dashboard/login/login.php", "Sign in to your GDPS account."),
+        ("Daily level history", "/dashboard/stats/dailyTable.php", "Browse scheduled daily and weekly levels."),
+        ("Map packs", "/dashboard/stats/packTable.php", "Explore packs and their included levels."),
+        ("Gauntlets", "/dashboard/stats/gauntletTable.php", "See the levels in each gauntlet."),
+        ("Gauntlets manager", "/dashboard/gauntlets/manage", "Create, update, and remove gauntlets."),
+        ("Statistics", "/tools/stats/stats.php", "Review ratings, songs, and server activity."),
+        ("Moderation", "/control/moderation", "Open authorized moderation tools and logs."),
+        ("Admin tools", "/tools/", "Manage accounts, packs, quests, and leaderboards."),
+    )
+    quick_link_cards = "".join(
+        f"<a class='quick-link' href='{path}'><strong>{html.escape(label)}</strong>"
+        f"<span>{html.escape(description)}</span></a>"
+        for label, path, description in quick_links
+        if visible_dashboard_link(path)
+    )
     return _page(
         "GDPS Dashboard",
-        f"""<p>Level upload activity.</p>
-        <h2>Recent uploads</h2>
-        <table><thead><tr><th>Period</th><th>Levels</th></tr></thead>
-        <tbody>{''.join(daily_rows)}</tbody></table>
-        <h2>Monthly uploads</h2>
-        <table><thead><tr><th>Month</th><th>Levels</th></tr></thead>
-        <tbody>{''.join(month_rows)}</tbody></table>
-        <p><a href="/dashboard/stats/dailyTable.php">Daily level history</a> |
-        <a href="/dashboard/stats/packTable.php">Map packs</a> |
-        <a href="/dashboard/stats/gauntletTable.php">Gauntlets</a> |
-        <a href="/dashboard/account/unlisted.php">My unlisted levels</a> |
-        <a href="/tools/stats/reportList.php">Reported levels</a> |
-        <a href="/dashboard/stats/modActions.php">Moderator statistics</a> |
-        <a href="/dashboard/stats/modActionsList.php">Moderator action log</a> |
-        <a href="/control/login">Control panel login</a></p>""",
+        f"""<p>Live activity and shortcuts for your server.</p>
+        <section class="metric-grid" aria-label="Server overview">{metric_cards}</section>
+        <section class="panel"><h2>Recent uploads</h2>
+        <div class="activity-list">{activity_bars(daily_counts)}</div></section>
+        <section class="panel"><h2>Monthly uploads</h2>
+        <div class="activity-list">{activity_bars(monthly_counts)}</div></section>
+        <section class="panel"><h2>Quick access</h2>
+        <div class="quick-links">{quick_link_cards}</div></section>""",
     )
 
 

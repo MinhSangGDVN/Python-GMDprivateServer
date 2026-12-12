@@ -23,6 +23,7 @@ COMMAND_PERMISSIONS = {
     "toolModactions",
     "toolPackcreate",
     "toolQuestsCreate",
+    "toolGauntletManage",
     "toolSuggestlist",
 }
 IP_PERMISSIONS = {"actionFreeCopy"}

@@ -11,6 +11,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse
 
 from .config import ROOT
+from .dashboard_ui import dashboard_context, dashboard_page
 from .geometry_dash import clean_field
 from .permissions import has_permission
 from .saves_api import _account, _valid_password
@@ -30,10 +31,11 @@ def _value(form: dict[str, list[str]], key: str) -> str:
     return form.get(key, [""])[0]
 
 
-def _response_page(title: str, message: str, status_code: int = 200):
-    return HTMLResponse(
-        f"<!doctype html><title>{html.escape(title)}</title>"
-        f"<h1>{html.escape(title)}</h1><p>{message}</p>",
+def _response_page(title: str, message: str, status_code: int = 200) -> HTMLResponse:
+    return dashboard_page(
+        title,
+        f"<section class='panel notice'><p>{message}</p></section>"
+        f"<p><a class='button' href='/tools/'>Back to tools</a></p>",
         status_code=status_code,
     )
 
@@ -267,16 +269,20 @@ _FORMS = {
 }
 
 
-async def _form_page(path: str):
+async def _form_page(path: str) -> HTMLResponse:
     title, fields = _FORMS[path]
     inputs = "".join(
-        f'<label>{html.escape(label)} <input name="{name}" type="{kind}" required></label><br>'
+        f'<label for="field-{html.escape(name, quote=True)}">{html.escape(label)}'
+        f'<input id="field-{html.escape(name, quote=True)}" name="{html.escape(name, quote=True)}" '
+        f'type="{html.escape(kind, quote=True)}" required></label>'
         for label, name, kind in fields
     )
-    return HTMLResponse(
-        f"<!doctype html><title>{html.escape(title)}</title>"
-        f"<h1>{html.escape(title)}</h1><form method=post action=\"{path}\">"
-        f"{inputs}<button type=submit>Submit</button></form>"
+    return dashboard_page(
+        title,
+        f"<section class='panel'><form class='form-grid' method='post' "
+        f"action='{html.escape(path, quote=True)}'>{inputs}"
+        "<div class='form-actions'><button type='submit'>Submit</button>"
+        "<a class='button' href='/tools/'>Cancel</a></div></form></section>",
     )
 
 
@@ -291,12 +297,29 @@ def _register_tool(path: str, handler):
 @router.get("/tools/")
 @router.get("/tools")
 @router.get("/tools/index.php")
-async def tools_index():
-    links = "".join(
-        f'<li><a href="{path}">{html.escape(title)}</a></li>'
-        for path, (title, _fields) in _FORMS.items()
+async def tools_index() -> HTMLResponse:
+    context = dashboard_context()
+    permitted = {
+        "/tools/packCreate.php": context.get("can_create_packs", False),
+        "/tools/addQuests.php": context.get("can_create_quests", False),
+        "/tools/leaderboardsBan.php": context.get("can_ban_leaderboards", False),
+        "/tools/leaderboardsUnban.php": context.get("can_ban_leaderboards", False),
+    }
+    cards = "".join(
+        f"<a class='tool-card' href='{html.escape(path, quote=True)}'>"
+        f"<strong>{html.escape(title)}</strong><span>{len(fields)} fields · Open tool</span></a>"
+        for path, (title, fields) in _FORMS.items()
+        if path not in permitted or permitted[path]
     )
-    return HTMLResponse(f"<!doctype html><title>Tools</title><h1>Tools</h1><ul>{links}</ul>")
+    return dashboard_page(
+        "Admin tools",
+        (
+            "<p>Account and authorized server management tools.</p>"
+            f"<section class='tool-grid'>{cards}</section>"
+            if cards
+            else "<p>No tools are available to this account.</p>"
+        ),
+    )
 
 
 _register_tool("/tools/account/changePassword.php", change_password)

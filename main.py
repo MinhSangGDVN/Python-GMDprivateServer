@@ -10,7 +10,7 @@ from urllib.parse import parse_qs
 
 import aiosqlite
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
 from starlette.middleware.sessions import SessionMiddleware
 
 
@@ -23,6 +23,12 @@ from gdps.config import ROOT, initialize_session_secret, settings
 from gdps.control_api import router as control_router
 from gdps.captcha import captcha_response_field, validate_captcha_settings, verify_captcha
 from gdps.database import connect, connect_request
+from gdps.dashboard_ui import (
+    dashboard_page,
+    reset_dashboard_context,
+    set_dashboard_context,
+    visible_dashboard_link,
+)
 from gdps.discord_api import router as discord_router
 from gdps.game_auth import log_invalid_login_attempt, too_many_login_attempts
 from gdps.level_api import router as level_router
@@ -37,6 +43,7 @@ from gdps.migration import migrate
 from gdps.misc_api import router as misc_router
 from gdps.maintenance_api import router as maintenance_router
 from gdps.messages_api import router as messages_router
+from gdps.permissions import has_permission
 from gdps.scores_api import router as scores_router
 from gdps.saves_api import router as saves_router
 from gdps.song_tools_api import router as song_tools_router
@@ -81,13 +88,7 @@ async def lifespan(app: FastAPI):
 
 settings = initialize_session_secret(settings)
 logger.info("SESSION_SECRET is ready; configuration file: %s", ROOT / ".env")
-app = FastAPI(title="GDPS Python Server", version="0.2.0", lifespan=lifespan)
-app.add_middleware(
-    SessionMiddleware,
-    secret_key=settings.session_secret,
-    same_site="lax",
-    https_only=settings.session_cookie_secure,
-)
+app = FastAPI(title=f"{settings.gdps_name} Python Server", version="0.2.0", lifespan=lifespan)
 app.include_router(level_router)
 app.include_router(admin_tools_router)
 app.include_router(levelpacks_router)
@@ -114,9 +115,75 @@ app.include_router(control_router)
 async def sqlite_request_connection(request: Request, call_next):
     db = await connect_request(settings.database_path)
     request.state.db = db
+    dashboard_values = {
+        "authenticated": False,
+        "is_admin": False,
+        "can_manage_accounts": False,
+        "can_manage_gauntlets": False,
+        "can_moderate": False,
+        "can_use_tools": False,
+        "can_open_control": False,
+        "can_create_packs": False,
+        "can_create_quests": False,
+        "can_ban_leaderboards": False,
+    }
+    path = request.url.path
+    dashboard_route = (
+        path.startswith(("/dashboard", "/control", "/tools/stats/"))
+        or path in {
+            "/tools",
+            "/tools/",
+            "/tools/index.php",
+            "/tools/account/changePassword.php",
+            "/tools/account/changeUsername.php",
+            "/tools/leaderboardsBan.php",
+            "/tools/leaderboardsUnban.php",
+            "/tools/packCreate.php",
+            "/tools/addQuests.php",
+            "/tools/revertLikes.php",
+        }
+    )
+    account_id = request.session.get("account_id") if dashboard_route else None
+    if isinstance(account_id, int):
+        cursor = await db.execute(
+            "SELECT isActive, isAdmin FROM accounts WHERE accountID=?", (account_id,)
+        )
+        account = await cursor.fetchone()
+        if account is not None and account["isActive"]:
+            dashboard_values["authenticated"] = True
+            is_owner = account_id == settings.owner_account_id and account_id > 0
+            is_admin = bool(account["isAdmin"]) or is_owner
+            dashboard_values["is_admin"] = is_admin
+            dashboard_values["can_manage_accounts"] = is_admin
+            dashboard_values["can_manage_gauntlets"] = await has_permission(
+                db, account_id, "toolGauntletManage"
+            )
+            dashboard_values["can_create_packs"] = await has_permission(
+                db, account_id, "toolPackcreate"
+            )
+            dashboard_values["can_create_quests"] = await has_permission(
+                db, account_id, "toolQuestsCreate"
+            )
+            dashboard_values["can_ban_leaderboards"] = await has_permission(
+                db, account_id, "toolLeaderboardsban"
+            )
+            dashboard_values["can_moderate"] = (
+                dashboard_values["can_ban_leaderboards"]
+                or await has_permission(db, account_id, "toolModactions")
+            )
+            dashboard_values["can_use_tools"] = (
+                dashboard_values["can_create_packs"]
+                or dashboard_values["can_create_quests"]
+                or dashboard_values["can_ban_leaderboards"]
+            )
+            dashboard_values["can_open_control"] = is_admin or await is_moderator(
+                db, account_id
+            )
+    context_token = set_dashboard_context(dashboard_values)
     try:
         return await call_next(request)
     finally:
+        reset_dashboard_context(context_token)
         await db.close()
 
 
@@ -127,6 +194,14 @@ async def dashboard_language(request: Request, call_next):
         return await call_next(request)
     finally:
         reset_request_language(language_token)
+
+
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=settings.session_secret,
+    same_site="lax",
+    https_only=settings.session_cookie_secure,
+)
 
 
 async def account_exists(db: aiosqlite.Connection, account_id: int) -> bool:
@@ -163,16 +238,7 @@ async def _form(request: Request) -> dict[str, list[str]]:
 
 
 def _page(title: str, body: str) -> HTMLResponse:
-    return HTMLResponse(
-        "<!doctype html><html><head><meta charset='utf-8'>"
-        f"<title>{html.escape(title)}</title>"
-        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-        "<style>body{font:16px system-ui;max-width:900px;margin:3rem auto;padding:0 1rem}"
-        "input,button,textarea{font:inherit;padding:.45rem;margin:.25rem 0}"
-        ".warning{background:#fff1c2;padding:1rem;border:1px solid #d99b00}"
-        "table{border-collapse:collapse}td,th{padding:.4rem;border:1px solid #aaa}</style>"
-        f"</head><body><h1>{html.escape(title)}</h1>{body}</body></html>"
-    )
+    return dashboard_page(title, body)
 
 
 async def _csrf(request: Request) -> str:
@@ -299,11 +365,15 @@ def _web_account_form(message: str = "") -> HTMLResponse:
 
 
 @app.get("/tools/account/registerAccount.php", response_class=HTMLResponse)
+@app.get("/dashboard/account/register.php", response_class=HTMLResponse)
+@app.get("/dashboard/account/registerAccount.php", response_class=HTMLResponse)
 async def register_account_page():
     return _web_account_form()
 
 
 @app.post("/tools/account/registerAccount.php", response_class=HTMLResponse)
+@app.post("/dashboard/account/register.php", response_class=HTMLResponse)
+@app.post("/dashboard/account/registerAccount.php", response_class=HTMLResponse)
 async def register_account_web(request: Request):
     form = await _form(request)
     username = _form_value(form, "username").strip()
@@ -437,6 +507,16 @@ async def login_gj_account(request: Request):
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+@app.get("/", response_class=HTMLResponse)
+async def root_page():
+    return FileResponse(ROOT / "index.html", media_type="text/html")
+
+
+@app.get("/logo.png")
+async def server_logo():
+    return FileResponse(ROOT / "logo.png", media_type="image/png")
 
 
 @app.get("/control/login", response_class=HTMLResponse)
@@ -634,11 +714,12 @@ async def control_logout(request: Request):
 @app.get("/dashboard/login/logout.php", response_class=HTMLResponse)
 async def dashboard_logout_page(request: Request):
     csrf = await _csrf(request)
-    return HTMLResponse(
-        '<!doctype html><title>Log out</title><h1>Log out</h1>'
-        '<form method="post" action="/dashboard/login/logout.php">'
-        f'<input type="hidden" name="csrf_token" value="{html.escape(csrf)}">'
-        '<button type="submit">Log out</button></form>'
+    return _page(
+        "Log out",
+        "<section class='panel'><p>End this dashboard session?</p>"
+        "<form method='post' action='/dashboard/login/logout.php'>"
+        f"<input type='hidden' name='csrf_token' value='{html.escape(csrf)}'>"
+        "<button type='submit'>Log out</button></form></section>",
     )
 
 
@@ -667,14 +748,18 @@ async def dashboard_switch_language(request: Request, lang: str = ""):
 
 @app.get("/dashboard/errors/404.php", response_class=HTMLResponse)
 async def dashboard_not_found_page():
-    return HTMLResponse("<!doctype html><title>Not found</title><h1>-1</h1>", status_code=404)
+    return dashboard_page(
+        "Not found",
+        "<section class='panel'><p>The requested dashboard page was not found.</p></section>",
+        status_code=404,
+    )
 
 
 @app.get("/dashboard/errors/418.php", response_class=HTMLResponse)
 async def dashboard_teapot_page():
-    return HTMLResponse(
-        "<!doctype html><title>Error 418</title><h1>Error 418</h1>"
-        "<p>This server is a teapot.</p>",
+    return dashboard_page(
+        "Error 418",
+        "<section class='panel'><p>This server is a teapot.</p></section>",
         status_code=418,
     )
 

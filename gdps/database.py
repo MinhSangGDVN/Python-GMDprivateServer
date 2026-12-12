@@ -469,6 +469,7 @@ _ADDITIONAL_COLUMNS = {
         "toolLeaderboardsban": "INTEGER NOT NULL DEFAULT 0",
         "toolPackcreate": "INTEGER NOT NULL DEFAULT 0",
         "toolQuestsCreate": "INTEGER NOT NULL DEFAULT 0",
+        "toolGauntletManage": "INTEGER NOT NULL DEFAULT 0",
         "toolModactions": "INTEGER NOT NULL DEFAULT 0",
         "toolSuggestlist": "INTEGER NOT NULL DEFAULT 0",
         "profilecommandDiscord": "INTEGER NOT NULL DEFAULT 1",

@@ -7,6 +7,7 @@ import tempfile
 from dataclasses import dataclass
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import dotenv_values, load_dotenv
 
@@ -50,9 +51,34 @@ def _integer_list(name: str, default: str) -> tuple[int, ...]:
         raise RuntimeError(f"{name} must be a comma-separated list of integers") from exc
 
 
+def _https_url(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if not value:
+        return ""
+    try:
+        parsed = urlsplit(value)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be an absolute HTTPS URL") from exc
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or any(character.isspace() for character in value)
+    ):
+        raise RuntimeError(f"{name} must be an absolute HTTPS URL")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     database_path: Path
+    gdps_name: str
+    gdps_download_android_url: str
+    gdps_download_ios_url: str
+    gdps_download_windows_url: str
+    gdps_download_macos_url: str
+    gdps_download_geode_url: str
     owner_account_id: int
     session_secret: str
     session_cookie_secure: bool
@@ -106,6 +132,16 @@ class Settings:
     def captcha_enabled(self) -> bool:
         return self.captcha_type != 0
 
+    @property
+    def download_links(self) -> tuple[tuple[str, str, str], ...]:
+        return (
+            ("Android", self.gdps_download_android_url, "GDPS_DOWNLOAD_ANDROID_URL"),
+            ("iOS", self.gdps_download_ios_url, "GDPS_DOWNLOAD_IOS_URL"),
+            ("Windows", self.gdps_download_windows_url, "GDPS_DOWNLOAD_WINDOWS_URL"),
+            ("macOS", self.gdps_download_macos_url, "GDPS_DOWNLOAD_MACOS_URL"),
+            ("Geode", self.gdps_download_geode_url, "GDPS_DOWNLOAD_GEODE_URL"),
+        )
+
 
 def load_settings() -> Settings:
     owner_id = _integer("OWNER_ACCOUNT_ID", 0)
@@ -131,6 +167,12 @@ def load_settings() -> Settings:
     ) or os.getenv("CLOUDFLARED_SHA256", "").strip()
     return Settings(
         database_path=_path("DATABASE_PATH", "data/gdps.sqlite3"),
+        gdps_name=os.getenv("GDPS_NAME", "GDPS").strip() or "GDPS",
+        gdps_download_android_url=_https_url("GDPS_DOWNLOAD_ANDROID_URL"),
+        gdps_download_ios_url=_https_url("GDPS_DOWNLOAD_IOS_URL"),
+        gdps_download_windows_url=_https_url("GDPS_DOWNLOAD_WINDOWS_URL"),
+        gdps_download_macos_url=_https_url("GDPS_DOWNLOAD_MACOS_URL"),
+        gdps_download_geode_url=_https_url("GDPS_DOWNLOAD_GEODE_URL"),
         owner_account_id=owner_id,
         session_secret=os.getenv("SESSION_SECRET", ""),
         session_cookie_secure=_bool("SESSION_COOKIE_SECURE", False),

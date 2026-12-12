@@ -139,6 +139,8 @@ class PasswordTests(unittest.TestCase):
 
     def test_environment_settings_include_legacy_security_and_chests(self):
         environment = {
+            "GDPS_NAME": "Test Server",
+            "GDPS_DOWNLOAD_ANDROID_URL": "https://downloads.example.test/android.apk",
             "CAPTCHA_TYPE": "1",
             "HCAPTCHA_SITE_KEY": "site-key",
             "HCAPTCHA_SECRET": "secret",
@@ -152,6 +154,15 @@ class PasswordTests(unittest.TestCase):
         }
         with patch.dict(os.environ, environment):
             configured = load_settings()
+        self.assertEqual(configured.gdps_name, "Test Server")
+        self.assertEqual(
+            configured.download_links[0],
+            (
+                "Android",
+                "https://downloads.example.test/android.apk",
+                "GDPS_DOWNLOAD_ANDROID_URL",
+            ),
+        )
         self.assertEqual(configured.captcha_type, 1)
         self.assertEqual(configured.hcaptcha_site_key, "site-key")
         self.assertFalse(configured.session_grants)
@@ -164,6 +175,17 @@ class PasswordTests(unittest.TestCase):
         example = (ROOT / ".env.example").read_text(encoding="utf-8")
         self.assertIn("CLOUDFLARED_PATH=data/bin/cloudflared\n", example)
         self.assertNotIn("CLOUDFLARED_PATH=data/bin/clou\n", example)
+
+    def test_download_urls_require_https(self):
+        with patch.dict(
+            os.environ,
+            {"GDPS_DOWNLOAD_ANDROID_URL": "http://downloads.example.test/android.apk"},
+            clear=True,
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "GDPS_DOWNLOAD_ANDROID_URL must be an absolute HTTPS URL"
+            ):
+                load_settings()
 
     def test_enable_captcha_remains_a_fallback_when_type_is_unset(self):
         with patch.dict(os.environ, {"ENABLE_CAPTCHA": "true"}, clear=True):
@@ -353,6 +375,82 @@ class CaptchaTests(unittest.TestCase):
 
 
 class DatabaseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_downloads_page_shows_links_and_admin_configuration_hint(self):
+        from gdps.control_api import dashboard_downloads
+        from gdps.dashboard_ui import reset_dashboard_context, set_dashboard_context
+
+        configured = replace(
+            settings,
+            gdps_download_android_url="https://downloads.example.test/android.apk",
+        )
+        admin_token = set_dashboard_context(
+            {
+                "authenticated": True,
+                "is_admin": True,
+                "can_manage_accounts": True,
+                "can_manage_gauntlets": False,
+                "can_moderate": False,
+                "can_use_tools": False,
+                "can_open_control": False,
+            }
+        )
+        try:
+            with patch("gdps.control_api.settings", configured):
+                response = await dashboard_downloads()
+            self.assertIn(b"https://downloads.example.test/android.apk", response.body)
+            self.assertIn(b"GDPS_DOWNLOAD_IOS_URL", response.body)
+        finally:
+            reset_dashboard_context(admin_token)
+
+        guest_token = set_dashboard_context({"authenticated": False, "is_admin": False})
+        try:
+            with patch("gdps.control_api.settings", configured):
+                response = await dashboard_downloads()
+            self.assertNotIn(b"GDPS_DOWNLOAD_IOS_URL", response.body)
+        finally:
+            reset_dashboard_context(guest_token)
+
+    async def test_dashboard_navigation_tracks_login_and_admin_permissions(self):
+        from gdps.dashboard_ui import dashboard_page, reset_dashboard_context, set_dashboard_context
+
+        guest_token = set_dashboard_context(
+            {
+                "authenticated": False,
+                "can_manage_accounts": False,
+                "can_manage_gauntlets": False,
+                "can_moderate": False,
+                "can_use_tools": False,
+                "can_open_control": False,
+            }
+        )
+        try:
+            response = dashboard_page("Overview", "")
+            self.assertIn(b"/dashboard/account/register.php", response.body)
+            self.assertIn(b"/dashboard/login/login.php", response.body)
+            self.assertNotIn(b"/dashboard/gauntlets/manage", response.body)
+        finally:
+            reset_dashboard_context(guest_token)
+
+        admin_token = set_dashboard_context(
+            {
+                "authenticated": True,
+                "can_manage_accounts": True,
+                "can_manage_gauntlets": True,
+                "can_moderate": True,
+                "can_use_tools": True,
+                "can_open_control": True,
+            }
+        )
+        try:
+            response = dashboard_page("Overview", "")
+            self.assertNotIn(b"/dashboard/account/register.php", response.body)
+            self.assertNotIn(b"/dashboard/login/login.php", response.body)
+            self.assertIn(b"/control/logout", response.body)
+            self.assertIn(b"/dashboard/gauntlets/manage", response.body)
+            self.assertIn(b"/logo.png", response.body)
+        finally:
+            reset_dashboard_context(admin_token)
+
     async def _request(self, db, values):
         from starlette.requests import Request
         from urllib.parse import urlencode
@@ -1268,18 +1366,45 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import patch
 
         from gdps.admin_tools_api import (
+            _form_page,
             ban_leaderboard_user,
             change_password,
             change_username,
             create_map_pack,
             create_quest,
+            tools_index,
             unban_leaderboard_user,
         )
+        from gdps.dashboard_ui import reset_dashboard_context, set_dashboard_context
         from gdps.security import hash_password, verify_password
 
         with tempfile.TemporaryDirectory() as directory:
             db = await connect(Path(directory) / "gdps.sqlite3")
             try:
+                context_token = set_dashboard_context(
+                    {
+                        "authenticated": True,
+                        "can_manage_accounts": True,
+                        "can_manage_gauntlets": True,
+                        "can_moderate": True,
+                        "can_use_tools": True,
+                        "can_create_packs": True,
+                        "can_create_quests": True,
+                        "can_ban_leaderboards": True,
+                        "can_open_control": True,
+                    }
+                )
+                try:
+                    tools = await tools_index()
+                    self.assertIn(b"class='tool-grid'", tools.body)
+                    self.assertIn(b"Create map pack", tools.body)
+                    form_page = await _form_page("/tools/packCreate.php")
+                    self.assertIn(b"class='form-grid'", form_page.body)
+                    self.assertIn(b'action=\'/tools/packCreate.php\'', form_page.body)
+                    self.assertIn(b"/logo.png", form_page.body)
+                finally:
+                    reset_dashboard_context(context_token)
+
                 password = "admin-tool-password"
                 await db.execute(
                     """INSERT INTO accounts (accountID, userName, password, gjp2)
@@ -1399,7 +1524,9 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
     async def test_control_dashboard_and_owner_leaderboard_moderation(self):
         from gdps.control_api import (
             dashboard,
+            dashboard_accounts,
             dashboard_gauntlets,
+            dashboard_levels,
             dashboard_map_packs,
             legacy_dashboard_home,
             level_report_statistics,
@@ -1408,6 +1535,8 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             dashboard_unlisted_levels,
             revert_likes,
             revert_likes_form,
+            gauntlet_manager,
+            update_gauntlet,
         )
 
         with tempfile.TemporaryDirectory() as directory:
@@ -1417,6 +1546,27 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                     """INSERT INTO accounts
                        (accountID, userName, password, isActive)
                        VALUES (77, 'SiteOwner', 'hash', 1)"""
+                )
+                await db.execute(
+                    """INSERT INTO accounts
+                       (accountID, userName, password, email, isActive, registerDate)
+                       VALUES (78, 'OtherAccount', 'hash', 'private@example.test', 0, 100)"""
+                )
+                await db.execute(
+                    """INSERT INTO accounts (accountID, userName, password, isActive)
+                       VALUES (79, 'RegularAccount', 'hash', 1)"""
+                )
+                await db.execute(
+                    """INSERT INTO accounts (accountID, userName, password, isActive)
+                       VALUES (80, 'GauntletModerator', 'hash', 1)"""
+                )
+                gauntlet_role = await db.execute(
+                    """INSERT INTO roles (roleName, toolGauntletManage)
+                       VALUES ('Gauntlet management', 1)"""
+                )
+                await db.execute(
+                    "INSERT INTO roleassign (roleID, accountID) VALUES (?, 80)",
+                    (gauntlet_role.lastrowid,),
                 )
                 suggestion_role = await db.execute(
                     """INSERT INTO roles
@@ -1439,6 +1589,11 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                     """INSERT INTO levels
                        (levelID, levelName, extID, userID, unlisted)
                        VALUES (708, 'Private unlisted', '77', 7, 1)"""
+                )
+                await db.execute(
+                    """INSERT INTO levels
+                       (levelID, levelName, extID, userID, unlisted2)
+                       VALUES (709, 'Private secondary-unlisted', '77', 7, 1)"""
                 )
                 await db.execute(
                     """INSERT INTO mappacks (ID, name, levels, stars, coins)
@@ -1469,6 +1624,23 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 response = await legacy_dashboard_home(await self._request(db, {}))
                 self.assertIn(b"Recent uploads", response.body)
                 self.assertIn(b"Monthly uploads", response.body)
+                self.assertIn(b"class=\"metric-grid\"", response.body)
+                self.assertEqual(response.body.count(b"class='metric-card'"), 4)
+                self.assertIn(b"Quick access", response.body)
+                self.assertIn(b"role='meter'", response.body)
+                response = await dashboard_accounts(await self._request(db, {}))
+                self.assertIn(b"SiteOwner", response.body)
+                self.assertIn(b"OtherAccount", response.body)
+                self.assertNotIn(b"private@example.test", response.body)
+                response = await dashboard_accounts(await self._request(db, {}), q="%")
+                self.assertIn(b"No accounts found", response.body)
+                response = await dashboard_levels(await self._request(db, {}))
+                self.assertIn(b"Public level", response.body)
+                self.assertNotIn(b"Private unlisted", response.body)
+                self.assertNotIn(b"Private secondary-unlisted", response.body)
+                response = await dashboard_levels(await self._request(db, {}), q="707")
+                self.assertIn(b"Public level", response.body)
+                self.assertIn(b"1 public levels", response.body)
                 response = await dashboard_map_packs(await self._request(db, {}))
                 self.assertIn(b"Starter pack", response.body)
                 self.assertIn(b"Public level", response.body)
@@ -1526,6 +1698,64 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 ):
                     response = await dashboard(request)
                     self.assertIn("Public levels".encode(), response.body)
+
+                    manager_request = await self._request(db, {})
+                    manager_request.scope["session"] = {
+                        "account_id": 77,
+                        "csrf_token": "manager-csrf",
+                    }
+                    response = await gauntlet_manager(manager_request)
+                    self.assertIn(b"Add or replace a gauntlet", response.body)
+                    save_request = await self._request(
+                        db,
+                        {
+                            "csrf_token": "manager-csrf",
+                            "operation": "save",
+                            "gauntlet_id": "2",
+                            "level1": "707",
+                            "level2": "708",
+                            "level3": "0",
+                            "level4": "0",
+                            "level5": "0",
+                        },
+                    )
+                    save_request.scope["session"] = {
+                        "account_id": 77,
+                        "csrf_token": "manager-csrf",
+                    }
+                    response = await update_gauntlet(save_request)
+                    self.assertEqual(response.status_code, 303)
+                    cursor = await db.execute(
+                        "SELECT level1, level2, level3, level4, level5 FROM gauntlets WHERE ID=2"
+                    )
+                    self.assertEqual(tuple(await cursor.fetchone()), (707, 708, 0, 0, 0))
+
+                    regular_request = await self._request(db, {})
+                    regular_request.scope["session"] = {"account_id": 79}
+                    response = await gauntlet_manager(regular_request)
+                    self.assertIn(b"requires admin access", response.body)
+
+                    authorized_request = await self._request(db, {})
+                    authorized_request.scope["session"] = {"account_id": 80}
+                    response = await gauntlet_manager(authorized_request)
+                    self.assertIn(b"Add or replace a gauntlet", response.body)
+
+                    delete_request = await self._request(
+                        db,
+                        {
+                            "csrf_token": "manager-csrf",
+                            "operation": "delete",
+                            "gauntlet_id": "2",
+                        },
+                    )
+                    delete_request.scope["session"] = {
+                        "account_id": 77,
+                        "csrf_token": "manager-csrf",
+                    }
+                    response = await update_gauntlet(delete_request)
+                    self.assertEqual(response.status_code, 303)
+                    cursor = await db.execute("SELECT 1 FROM gauntlets WHERE ID=2")
+                    self.assertIsNone(await cursor.fetchone())
 
                     request = await self._request(
                         db,

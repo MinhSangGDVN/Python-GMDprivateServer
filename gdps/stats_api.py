@@ -8,6 +8,7 @@ import aiosqlite
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
 
+from .dashboard_ui import dashboard_page
 from .localization import localized
 
 router = APIRouter()
@@ -38,10 +39,7 @@ def _page(title: str, body: str) -> HTMLResponse:
     }.get(title)
     if title_key:
         title = localized(title_key)
-    return HTMLResponse(
-        "<!doctype html><meta charset=utf-8>"
-        f"<title>{html.escape(title)}</title><h1>{html.escape(title)}</h1>{body}"
-    )
+    return dashboard_page(title, body)
 
 
 @router.get("/tools/stats/songList.php", response_class=HTMLResponse)
