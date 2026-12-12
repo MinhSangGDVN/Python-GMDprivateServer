@@ -3,15 +3,44 @@ from __future__ import annotations
 import asyncio
 import datetime
 import decimal
+import posixpath
 import shutil
 import sqlite3
+import stat
+import tempfile
 import time
-from pathlib import Path
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 
 import mysql.connector
+import paramiko
 from mysql.connector import MySQLConnection
 
-from .config import Settings
+
+@dataclass(frozen=True)
+class MySQLCredentials:
+    host: str
+    port: int
+    user: str
+    password: str
+    database: str
+
+
+@dataclass(frozen=True)
+class SFTPCredentials:
+    host: str
+    port: int
+    user: str
+    password: str
+
+
+_ASSET_DIRS = (
+    PurePosixPath("data/levels"),
+    PurePosixPath("data/accounts"),
+    PurePosixPath("songs"),
+    PurePosixPath("sfx"),
+)
+_WEBROOT_CANDIDATES = ("", "public_html", "htdocs", "www", "httpdocs")
 
 
 def _quote(identifier: str) -> str:
@@ -40,22 +69,21 @@ def _sqlite_value(value):
     return value
 
 
-def _connect_mysql(settings: Settings) -> MySQLConnection:
-    required = (settings.mysql_host, settings.mysql_user, settings.mysql_database)
-    if not all(required):
-        raise RuntimeError("Configure all MIGRATION_MYSQL_* connection settings before migrating")
+def _connect_mysql(credentials: MySQLCredentials) -> MySQLConnection:
+    if not all((credentials.host, credentials.user, credentials.database)):
+        raise RuntimeError("Enter the MySQL host, username, and database before migrating")
     return mysql.connector.connect(
-        host=settings.mysql_host,
-        port=settings.mysql_port,
-        user=settings.mysql_user,
-        password=settings.mysql_password,
-        database=settings.mysql_database,
+        host=credentials.host,
+        port=credentials.port,
+        user=credentials.user,
+        password=credentials.password,
+        database=credentials.database,
         connection_timeout=10,
     )
 
 
-def _copy_database(settings: Settings, sqlite_path: Path) -> int:
-    source = _connect_mysql(settings)
+def _copy_database(credentials: MySQLCredentials, sqlite_path: Path) -> int:
+    source = _connect_mysql(credentials)
     target = None
     total_rows = 0
     try:
@@ -113,7 +141,12 @@ def _copy_database(settings: Settings, sqlite_path: Path) -> int:
             names = [str(column["Field"]) for column in columns]
             col_sql = ", ".join(_quote(name) for name in names)
             placeholders = ", ".join("?" for _ in names)
-            source_cursor.execute(f"SELECT {', '.join('`' + n.replace('`', '``') + '`' for n in names)} FROM `{table.replace('`', '``')}`")
+            source_columns = ", ".join(
+                "`" + name.replace("`", "``") + "`" for name in names
+            )
+            source_cursor.execute(
+                f"SELECT {source_columns} FROM `{table.replace('`', '``')}`"
+            )
             while batch := source_cursor.fetchmany(500):
                 rows = [tuple(_sqlite_value(row[name]) for name in names) for row in batch]
                 target.executemany(
@@ -149,60 +182,142 @@ def _copy_database(settings: Settings, sqlite_path: Path) -> int:
         source.close()
 
 
-def _copy_asset_dirs(source: Path, destination: Path) -> int:
+def _connect_sftp(credentials: SFTPCredentials):
+    if not all((credentials.host, credentials.user, credentials.password)):
+        raise RuntimeError("Enter the SFTP host, username, and password before migrating")
+    client = paramiko.SSHClient()
+    client.load_system_host_keys()
+    client.set_missing_host_key_policy(paramiko.RejectPolicy())
+    try:
+        client.connect(
+            hostname=credentials.host,
+            port=credentials.port,
+            username=credentials.user,
+            password=credentials.password,
+            timeout=10,
+            banner_timeout=10,
+            auth_timeout=10,
+            look_for_keys=False,
+            allow_agent=False,
+        )
+        return client, client.open_sftp()
+    except Exception:
+        client.close()
+        raise
+
+
+def _remote_is_directory(sftp, path: str) -> bool:
+    try:
+        return stat.S_ISDIR(sftp.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _webroot(sftp) -> str:
+    for candidate in _WEBROOT_CANDIDATES:
+        root = candidate or "."
+        if any(
+            _remote_is_directory(sftp, posixpath.join(root, str(relative)))
+            for relative in _ASSET_DIRS
+        ):
+            return root
+    raise RuntimeError(
+        "Could not find data/levels, data/accounts, songs, or sfx in the SFTP home "
+        "or a standard webroot folder"
+    )
+
+
+def _download_tree(sftp, remote_dir: str, local_dir: Path) -> int:
+    local_dir.mkdir(parents=True, exist_ok=True)
     copied = 0
-    for relative in (Path("data/levels"), Path("songs"), Path("sfx")):
-        from_dir = source / relative
-        to_dir = destination / relative
-        if not from_dir.is_dir():
+    for entry in sftp.listdir_attr(remote_dir):
+        name = entry.filename
+        if name in {".", ".."} or "/" in name or "\\" in name:
             continue
-        to_dir.mkdir(parents=True, exist_ok=True)
-        for item in from_dir.rglob("*"):
-            target = to_dir / item.relative_to(from_dir)
-            if item.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-            elif item.is_file():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(item, target)
-                copied += 1
+        remote_path = posixpath.join(remote_dir, name)
+        local_path = local_dir / name
+        mode = entry.st_mode
+        if stat.S_ISDIR(mode):
+            copied += _download_tree(sftp, remote_path, local_path)
+        elif stat.S_ISREG(mode):
+            with sftp.open(remote_path, "rb") as remote, local_path.open("wb") as local:
+                shutil.copyfileobj(remote, local, length=1024 * 1024)
+            copied += 1
     return copied
 
 
-async def migrate(settings: Settings, sqlite_path: Path, destination: Path) -> dict[str, int]:
-    source_path = settings.migration_source_path
-    if source_path is None or not source_path.is_dir():
-        raise RuntimeError("MIGRATION_SOURCE_PATH must point to an existing old GDPS installation")
-    resolved_destination = destination.resolve()
-    if source_path == resolved_destination:
-        raise RuntimeError("MIGRATION_SOURCE_PATH must not be the current installation")
-
-    # Probe the configured MariaDB connection before any local files are overwritten.
-    connection = await asyncio.to_thread(_connect_mysql, settings)
-    connection.close()
-
-    backup_dir = sqlite_path.parent / "backups"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    backup_path = backup_dir / f"pre-migration-{int(time.time())}.sqlite3"
-    backup = sqlite3.connect(backup_path)
+def _stage_assets(credentials: SFTPCredentials, stage: Path) -> int:
+    client, sftp = _connect_sftp(credentials)
     try:
-        current = sqlite3.connect(sqlite_path)
-        try:
-            current.backup(backup)
-        finally:
-            current.close()
+        root = _webroot(sftp)
+        copied = 0
+        for relative in _ASSET_DIRS:
+            remote_dir = posixpath.join(root, str(relative))
+            if not _remote_is_directory(sftp, remote_dir):
+                continue
+            copied += _download_tree(sftp, remote_dir, stage / Path(str(relative)))
+        return copied
     finally:
-        backup.close()
+        sftp.close()
+        client.close()
 
-    row_count = await asyncio.to_thread(_copy_database, settings, sqlite_path)
-    try:
-        asset_count = await asyncio.to_thread(_copy_asset_dirs, source_path, destination)
-    except Exception:
-        restore = sqlite3.connect(sqlite_path)
-        snapshot = sqlite3.connect(backup_path)
+
+def _install_staged_assets(stage: Path, destination: Path) -> None:
+    for item in stage.rglob("*"):
+        target = destination / item.relative_to(stage)
+        if item.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        elif item.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, target)
+
+
+def _run_migration(
+    mysql: MySQLCredentials,
+    sftp: SFTPCredentials,
+    sqlite_path: Path,
+    destination: Path,
+) -> dict[str, int]:
+    probe = _connect_mysql(mysql)
+    probe.close()
+
+    destination.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".gdps-migration-", dir=destination) as temp:
+        stage = Path(temp)
+        file_count = _stage_assets(sftp, stage)
+
+        backup_dir = sqlite_path.parent / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup_path = backup_dir / f"pre-migration-{int(time.time())}.sqlite3"
+        backup = sqlite3.connect(backup_path)
         try:
-            snapshot.backup(restore)
+            current = sqlite3.connect(sqlite_path)
+            try:
+                current.backup(backup)
+            finally:
+                current.close()
         finally:
-            snapshot.close()
-            restore.close()
-        raise
-    return {"rows": row_count, "files": asset_count}
+            backup.close()
+
+        try:
+            row_count = _copy_database(mysql, sqlite_path)
+            _install_staged_assets(stage, destination)
+        except Exception:
+            restore = sqlite3.connect(sqlite_path)
+            snapshot = sqlite3.connect(backup_path)
+            try:
+                snapshot.backup(restore)
+            finally:
+                snapshot.close()
+                restore.close()
+            raise
+    return {"rows": row_count, "files": file_count}
+
+
+async def migrate(
+    mysql: MySQLCredentials,
+    sftp: SFTPCredentials,
+    sqlite_path: Path,
+    destination: Path,
+) -> dict[str, int]:
+    return await asyncio.to_thread(_run_migration, mysql, sftp, sqlite_path, destination)

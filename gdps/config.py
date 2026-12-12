@@ -114,12 +114,6 @@ class Settings:
     cloudflared_sha256: str
     cloudflared_path: Path
     server_port: int
-    migration_source_path: Path | None
-    mysql_host: str
-    mysql_port: int
-    mysql_user: str
-    mysql_password: str
-    mysql_database: str
     discord_enabled: bool
     discord_secret: str
     discord_bot_token: str
@@ -170,8 +164,6 @@ class Settings:
 
 def load_settings() -> Settings:
     owner_id = _integer("OWNER_ACCOUNT_ID", 0)
-    mysql_port = _integer("MIGRATION_MYSQL_PORT", 3306)
-    migration_path = os.getenv("MIGRATION_SOURCE_PATH", "").strip()
     platform_checksum_env = _CLOUDFLARED_CHECKSUM_ENV.get(
         (platform.system(), platform.machine().lower())
     )
@@ -214,14 +206,6 @@ def load_settings() -> Settings:
         cloudflared_sha256=cloudflared_sha256.lower(),
         cloudflared_path=_path("CLOUDFLARED_PATH", "data/bin/cloudflared"),
         server_port=_port("SERVER_PORT", 8080),
-        migration_source_path=(
-            Path(migration_path).expanduser().resolve() if migration_path else None
-        ),
-        mysql_host=os.getenv("MIGRATION_MYSQL_HOST", "127.0.0.1"),
-        mysql_port=mysql_port,
-        mysql_user=os.getenv("MIGRATION_MYSQL_USER", ""),
-        mysql_password=os.getenv("MIGRATION_MYSQL_PASSWORD", ""),
-        mysql_database=os.getenv("MIGRATION_MYSQL_DATABASE", ""),
         discord_enabled=_bool("DISCORD_ENABLED"),
         discord_secret=os.getenv("DISCORD_SECRET", ""),
         discord_bot_token=os.getenv("DISCORD_BOT_TOKEN", ""),

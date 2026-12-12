@@ -39,7 +39,7 @@ from gdps.level_reupload_api import router as level_reupload_router
 from gdps.link_api import router as link_router
 from gdps.localization import reset_request_language, set_request_language
 from gdps.interactions_api import router as interactions_router
-from gdps.migration import migrate
+from gdps.migration import MySQLCredentials, SFTPCredentials, migrate
 from gdps.misc_api import router as misc_router
 from gdps.maintenance_api import router as maintenance_router
 from gdps.messages_api import router as messages_router
@@ -71,7 +71,6 @@ async def lifespan(app: FastAPI):
         )
     logger.info("SQLite database: %s", settings.database_path)
     logger.info("Configuration file: %s", ROOT / ".env")
-    logger.info("Old installation path: %s", settings.migration_source_path or "(not configured)")
     try:
         app.state.cloudflared = await start_tunnel(settings)
         yield
@@ -587,11 +586,25 @@ async def control_panel(request: Request):
           <button name="operation" value="remove">Remove</button>
         </form>
         <h2>Legacy data migration</h2>
-        <p class="warning"><strong>Warning:</strong> Confirming migration replaces matching database
-        tables and overwrites matching level, song, and SFX files. A database backup is created
-        before import. Review the configured source path and MariaDB connection first.</p>
+        <p class="warning"><strong>Warning:</strong> This imports the selected MySQL database and
+        overwrites matching levels, account saves, songs, and SFX from the old server. A SQLite
+        backup is created first. SFTP must be able to access the old server's files, and its SSH
+        host key must already be trusted by this server. Open this page over HTTPS.</p>
         <form method="post" action="/control/migrate">
           <input type="hidden" name="csrf_token" value="{html.escape(csrf)}">
+          <h3>Old server MySQL</h3>
+          <label>Host <input name="mysql_host" required autocomplete="off"></label>
+          <label>Port <input name="mysql_port" type="number" min="1" max="65535" value="3306" required></label>
+          <label>Database <input name="mysql_database" required autocomplete="off"></label>
+          <label>Username <input name="mysql_user" required autocomplete="username"></label>
+          <label>Password <input name="mysql_password" type="password" autocomplete="new-password"></label>
+          <h3>Old server SFTP</h3>
+          <label>Host <input name="sftp_host" required autocomplete="off"></label>
+          <label>Port <input name="sftp_port" type="number" min="1" max="65535" value="22" required></label>
+          <label>Username <input name="sftp_user" required autocomplete="username"></label>
+          <label>Password <input name="sftp_password" type="password" required autocomplete="new-password"></label>
+          <p>Files are searched in the SFTP home, public_html, htdocs, www, or httpdocs directory.
+          No local migration path is needed.</p>
           <label>Type OVERWRITE to proceed <input name="confirmation" required></label>
           <button type="submit">Migrate old GDPS</button>
         </form>
@@ -671,13 +684,38 @@ async def migrate_legacy(request: Request):
     account_id, authorized = await _authorized(request, owner_only=True)
     if not authorized or account_id != settings.owner_account_id:
         return _page("Access denied", "<p>Only the configured owner may migrate data.</p>")
+    if request.url.scheme != "https":
+        return _page(
+            "Migration unavailable",
+            "<p>Use an HTTPS connection to submit MySQL and SFTP credentials.</p>",
+        )
     form = await _form(request)
     if not await _valid_csrf(request, form):
         return _page("Request rejected", "<p>Invalid session token.</p>")
     if _form_value(form, "confirmation") != "OVERWRITE":
         return _page("Migration cancelled", "<p>Enter OVERWRITE exactly to confirm migration.</p>")
     try:
-        counts = await migrate(settings, settings.database_path, ROOT)
+        mysql_port = int(_form_value(form, "mysql_port"))
+        sftp_port = int(_form_value(form, "sftp_port"))
+    except ValueError:
+        return _page("Migration cancelled", "<p>MySQL and SFTP ports must be valid numbers.</p>")
+    if not 1 <= mysql_port <= 65535 or not 1 <= sftp_port <= 65535:
+        return _page("Migration cancelled", "<p>Ports must be between 1 and 65535.</p>")
+    mysql = MySQLCredentials(
+        host=_form_value(form, "mysql_host").strip(),
+        port=mysql_port,
+        user=_form_value(form, "mysql_user").strip(),
+        password=_form_value(form, "mysql_password"),
+        database=_form_value(form, "mysql_database").strip(),
+    )
+    sftp = SFTPCredentials(
+        host=_form_value(form, "sftp_host").strip(),
+        port=sftp_port,
+        user=_form_value(form, "sftp_user").strip(),
+        password=_form_value(form, "sftp_password"),
+    )
+    try:
+        counts = await migrate(mysql, sftp, settings.database_path, ROOT)
     except Exception:
         logger.exception("Legacy data migration failed")
         return _page(

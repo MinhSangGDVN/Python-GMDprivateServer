@@ -6,6 +6,7 @@ import sqlite3
 import hashlib
 import io
 import os
+import stat
 import tarfile
 import tempfile
 import time
@@ -26,7 +27,14 @@ from gdps.captcha import (
     validate_captcha_settings,
     verify_captcha,
 )
-from gdps.migration import _copy_database
+from gdps.migration import (
+    MySQLCredentials,
+    SFTPCredentials,
+    _copy_database,
+    _download_tree,
+    _stage_assets,
+    _webroot,
+)
 from gdps.self_update import _apply_archive, update_from_core
 from gdps.geometry_dash import gen_multi, gen_solo, gen_solo2, xor_cipher
 from gdps.security import hash_gjp2, hash_password, verify_password
@@ -2726,7 +2734,13 @@ class MigrationTests(unittest.TestCase):
             target.commit()
             target.close()
             with patch("gdps.migration._connect_mysql", return_value=Connection()):
-                self.assertEqual(_copy_database(settings, path), 1)
+                self.assertEqual(
+                    _copy_database(
+                        MySQLCredentials("localhost", 3306, "user", "", "gdps"),
+                        path,
+                    ),
+                    1,
+                )
 
             target = sqlite3.connect(path)
             try:
@@ -2740,6 +2754,98 @@ class MigrationTests(unittest.TestCase):
                 self.assertEqual(len(unique_indexes), 1)
             finally:
                 target.close()
+
+    def test_sftp_source_discovers_common_webroot_and_copies_nested_files(self):
+        class Entry:
+            def __init__(self, filename, mode):
+                self.filename = filename
+                self.st_mode = mode
+
+        class SFTP:
+            directories = {"public_html/data/levels", "public_html/data/levels/sub"}
+
+            def lstat(self, path):
+                if path in self.directories:
+                    return type("Attributes", (), {"st_mode": stat.S_IFDIR})()
+                raise FileNotFoundError(path)
+
+            def listdir_attr(self, path):
+                if path == "public_html/data/levels":
+                    return [
+                        Entry("one", stat.S_IFREG),
+                        Entry("sub", stat.S_IFDIR),
+                        Entry("linked", stat.S_IFLNK),
+                    ]
+                if path == "public_html/data/levels/sub":
+                    return [Entry("two", stat.S_IFREG)]
+                return []
+
+            def open(self, path, mode):
+                return io.BytesIO(path.encode())
+
+        with tempfile.TemporaryDirectory() as directory:
+            sftp = SFTP()
+            self.assertEqual(_webroot(sftp), "public_html")
+            copied = _download_tree(
+                sftp, "public_html/data/levels", Path(directory) / "levels"
+            )
+            self.assertEqual(copied, 2)
+            self.assertEqual(
+                (Path(directory) / "levels" / "one").read_bytes(),
+                b"public_html/data/levels/one",
+            )
+            self.assertEqual(
+                (Path(directory) / "levels" / "sub" / "two").read_bytes(),
+                b"public_html/data/levels/sub/two",
+            )
+            self.assertFalse((Path(directory) / "levels" / "linked").exists())
+
+    def test_sftp_stages_level_files_and_account_saves(self):
+        class Entry:
+            def __init__(self, filename, mode):
+                self.filename = filename
+                self.st_mode = mode
+
+        class SFTP:
+            directories = {
+                "public_html/data/levels",
+                "public_html/data/accounts",
+                "public_html/data/accounts/keys",
+            }
+
+            def lstat(self, path):
+                if path in self.directories:
+                    return type("Attributes", (), {"st_mode": stat.S_IFDIR})()
+                raise FileNotFoundError(path)
+
+            def listdir_attr(self, path):
+                if path == "public_html/data/levels":
+                    return [Entry("42", stat.S_IFREG)]
+                if path == "public_html/data/accounts":
+                    return [Entry("17", stat.S_IFREG), Entry("keys", stat.S_IFDIR)]
+                if path == "public_html/data/accounts/keys":
+                    return [Entry("17", stat.S_IFREG)]
+                return []
+
+            def open(self, path, mode):
+                return io.BytesIO(path.encode())
+
+            def close(self):
+                pass
+
+        class Client:
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            sftp = SFTP()
+            credentials = SFTPCredentials("old.example", 22, "user", "password")
+            with patch("gdps.migration._connect_sftp", return_value=(Client(), sftp)):
+                copied = _stage_assets(credentials, Path(directory))
+            self.assertEqual(copied, 3)
+            self.assertTrue((Path(directory) / "data/levels/42").is_file())
+            self.assertTrue((Path(directory) / "data/accounts/17").is_file())
+            self.assertTrue((Path(directory) / "data/accounts/keys/17").is_file())
 
 
 class CloudflaredTests(unittest.TestCase):

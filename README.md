@@ -154,13 +154,15 @@ leaderboard-ban operations additionally honor the imported `toolModactions`
 and `toolLeaderboardsban` role permissions; the configured owner can always
 perform them.
 
-To migrate data, configure `MIGRATION_SOURCE_PATH` and all `MIGRATION_MYSQL_*`
-settings in `.env`, restart, and submit the explicit `OVERWRITE` confirmation
-from the owner panel. The migration makes a SQLite backup under `data/backups`
-and replaces matching database tables and files. Matching files under
-`data/levels`, `songs`, and `sfx` may be overwritten. Review the source and
-destination carefully before confirming. The importer copies database tables and those asset directories from the old
-installation.
+To migrate data, open the owner panel and enter the old server's MySQL and SFTP
+login details. No local migration path or `.env` configuration is needed. The
+importer copies the selected MySQL database into SQLite and looks for
+`data/levels`, `data/accounts` (including account saves), `songs`, and `sfx` in
+the SFTP home or a common webroot directory (`public_html`, `htdocs`, `www`, or
+`httpdocs`). It creates a SQLite backup under `data/backups` before replacing
+database tables or overwriting matching files. The old server's SSH host key
+must be trusted by the account running this server. Submit credentials only
+over HTTPS.
 
 Raw SQLite commands are disabled by default. Enabling `ALLOW_RAW_SQL=true`
 exposes an owner-only control-panel form that can change or delete database
