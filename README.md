@@ -176,10 +176,11 @@ credentials, or fingerprint; SQL uploads are limited to 50 MiB.
 Level editor payloads are stored in `data/levels/<levelID>`; database-only
 migration may therefore leave levels without playable object data. Use file
 migration as well, or restore the matching level files.
-Legacy level files stored as Base64-wrapped gzip (`H4sI...`) are unwrapped
-before the game protocol response is encoded. For modern clients, `kS1`
-payloads are zlib/Base64 encoded while `kS38` payloads remain raw; invalid or
-oversized stored data fails closed and is logged.
+Legacy level files stored as Base64-wrapped gzip (`H4sI...`) or raw gzip are
+unwrapped before the game protocol response is encoded. An empty or unreadable
+file falls back to `levels.levelString` when a database copy is available. For
+modern clients, `kS1` payloads are zlib/Base64 encoded while `kS38` payloads
+remain raw; invalid or oversized stored data fails closed and is logged.
 
 Raw SQLite commands are disabled by default. Enabling `ALLOW_RAW_SQL=true`
 exposes an owner-only control-panel form that can change or delete database

@@ -664,6 +664,30 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await db.close()
 
+    async def test_download_logs_payload_file_without_level_database_row(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from gdps.level_api import download_level
+
+        with tempfile.TemporaryDirectory() as directory:
+            db = await connect(Path(directory) / "gdps.sqlite3")
+            try:
+                levels_path = Path(directory) / "levels"
+                levels_path.mkdir()
+                (levels_path / "8806").write_text("level-data", encoding="utf-8")
+                with patch("gdps.level_api.LEVELS_PATH", levels_path):
+                    with self.assertLogs("gdps.level_api", level="ERROR") as logged:
+                        response = await download_level(
+                            await self._request(db, {"levelID": "8806", "gameVersion": "22"})
+                        )
+
+                self.assertEqual(response.body, b"-1")
+                self.assertIn("no matching levels database row", logged.output[0])
+            finally:
+                await db.close()
+
     async def test_2209_download_unwraps_gzip_base64_level_files(self):
         import base64
         import gzip
@@ -706,6 +730,45 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 level_wire = ":".join(parts[level_start:level_end])
                 self.assertEqual(level_wire, raw_level)
                 self.assertEqual(hashes.split("#", 1)[0], gen_solo(raw_level))
+            finally:
+                await db.close()
+
+    async def test_download_accepts_binary_gzip_and_falls_back_to_database_copy(self):
+        import gzip
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from gdps.level_api import download_level
+
+        raw_level = "kS38,1_140_2_140_3_142"
+        with tempfile.TemporaryDirectory() as directory:
+            db = await connect(Path(directory) / "gdps.sqlite3")
+            try:
+                await db.executemany(
+                    """INSERT INTO levels (levelID, levelName, levelString)
+                       VALUES (?, ?, ?)""",
+                    (
+                        (8804, "Binary gzip", ""),
+                        (8805, "Database fallback", raw_level),
+                    ),
+                )
+                await db.commit()
+                levels_path = Path(directory) / "levels"
+                levels_path.mkdir()
+                (levels_path / "8804").write_bytes(gzip.compress(raw_level.encode("utf-8")))
+                (levels_path / "8805").write_bytes(b"")
+
+                with patch("gdps.level_api.LEVELS_PATH", levels_path):
+                    binary_response = await download_level(
+                        await self._request(db, {"levelID": "8804", "gameVersion": "22"})
+                    )
+                    fallback_response = await download_level(
+                        await self._request(db, {"levelID": "8805", "gameVersion": "22"})
+                    )
+
+                for response in (binary_response, fallback_response):
+                    self.assertIn(f":4:{raw_level}:5:".encode(), response.body)
             finally:
                 await db.close()
 

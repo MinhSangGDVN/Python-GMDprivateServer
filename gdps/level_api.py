@@ -130,6 +130,29 @@ def _format_timestamp(value: int) -> str:
     return f"{stamp.day:02}-{stamp.month:02}-{stamp.year} {stamp.hour}-{stamp.minute:02}"
 
 
+def _read_level_file(path: Path) -> bytes:
+    with path.open("rb") as source:
+        return source.read(MAX_LEVEL_BYTES * 2 + 1)
+
+
+def _decode_level_data(data: bytes) -> str:
+    if len(data) > MAX_LEVEL_BYTES * 2:
+        raise ValueError("stored level data exceeds size limit")
+
+    if data.startswith(b"H4sI"):
+        data = decode_urlsafe_base64(data.decode("ascii").strip())
+
+    if data.startswith(b"\x1f\x8b"):
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as stored_level:
+            data = stored_level.read(MAX_LEVEL_BYTES + 1)
+        if len(data) > MAX_LEVEL_BYTES:
+            raise ValueError("decompressed level data exceeds size limit")
+
+    if len(data) > MAX_LEVEL_BYTES:
+        raise ValueError("level data exceeds size limit")
+    return data.decode("utf-8")
+
+
 @router.post("/downloadGJLevel.php")
 @router.post("/downloadGJLevel19.php")
 @router.post("/downloadGJLevel20.php")
@@ -164,6 +187,13 @@ async def download_level(request: Request):
     cursor = await db.execute("SELECT * FROM levels WHERE levelID = ?", (level_id,))
     level = await cursor.fetchone()
     if level is None:
+        level_path = LEVELS_PATH / str(level_id)
+        if level_path.is_file():
+            logger.error(
+                "Level %s has a payload file at %s but no matching levels database row",
+                level_id,
+                level_path,
+            )
         return PlainTextResponse("-1")
     client_ip = get_client_ip(request)
     if _number(level, "unlisted2") != 0 and not await _may_view_private_level(
@@ -210,24 +240,31 @@ async def download_level(request: Request):
             description = ""
 
     level_path = LEVELS_PATH / str(level_id)
-    level_source = "file" if level_path.is_file() else "database"
-    if level_path.is_file():
-        try:
-            level_string = await asyncio.to_thread(level_path.read_text, encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            logger.exception("Could not read level data from %s", level_path)
-            return PlainTextResponse("-1")
-    else:
+    level_source = "database"
+    try:
+        level_bytes = await asyncio.to_thread(_read_level_file, level_path)
+        level_string = _decode_level_data(level_bytes)
+        level_source = "file"
+    except FileNotFoundError:
+        level_string = ""
+    except (
+        OSError,
+        EOFError,
+        UnicodeDecodeError,
+        ValueError,
+        base64.binascii.Error,
+        zlib.error,
+    ):
+        logger.exception(
+            "Could not read level data from %s; trying the database copy", level_path
+        )
+        level_string = ""
+
+    if not level_string:
+        level_source = "database"
         level_string = _text(level, "levelString")
-    if level_string.startswith("H4sI"):
         try:
-            compressed = decode_urlsafe_base64(level_string)
-            with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stored_level:
-                decompressed = stored_level.read(MAX_LEVEL_BYTES + 1)
-            if len(decompressed) > MAX_LEVEL_BYTES:
-                logger.error("Gzip-wrapped level data exceeds size limit for level %s", level_id)
-                return PlainTextResponse("-1")
-            level_string = decompressed.decode("utf-8")
+            level_string = _decode_level_data(level_string.encode("utf-8"))
         except (
             OSError,
             EOFError,
@@ -236,7 +273,7 @@ async def download_level(request: Request):
             base64.binascii.Error,
             zlib.error,
         ):
-            logger.exception("Could not decode gzip-wrapped level data for level %s", level_id)
+            logger.exception("Could not decode database level data for level %s", level_id)
             return PlainTextResponse("-1")
     if not level_string:
         logger.error(
