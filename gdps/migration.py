@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import datetime
 import decimal
+import hashlib
+import hmac
 import posixpath
 import re
 import shutil
@@ -33,6 +36,19 @@ class SFTPCredentials:
     port: int
     user: str
     password: str
+    host_key_fingerprint: str = ""
+
+
+class HostKeyVerificationError(RuntimeError):
+    def __init__(self, fingerprint: str, *, mismatch: bool = False):
+        self.fingerprint = fingerprint
+        self.mismatch = mismatch
+        message = (
+            "The SFTP host key does not match the supplied fingerprint."
+            if mismatch
+            else "The SFTP host key is not trusted."
+        )
+        super().__init__(message)
 
 
 _ASSET_DIRS = (
@@ -569,6 +585,16 @@ def _alter_dump_table(target: sqlite3.Connection, statement: str) -> None:
             _set_dump_primary_key(target, table, primary_columns)
             continue
         else:
+            if re.fullmatch(r"\s*AUTO_INCREMENT\s*=\s*\d+\s*", operation, re.I):
+                continue
+            if re.match(
+                r"\s*(?:ENGINE|DEFAULT\s+CHARSET|CHARSET|COLLATE)\s*=",
+                operation,
+                re.I,
+            ):
+                continue
+            if re.match(r"\s*CONVERT\s+TO\s+CHARACTER\s+SET\b", operation, re.I):
+                continue
             auto_increment = re.match(
                 r"\s*MODIFY\s+", operation, re.I
             )
@@ -596,7 +622,10 @@ def _alter_dump_table(target: sqlite3.Connection, statement: str) -> None:
                     continue
                 if re.match(r"\s*ADD\s+CONSTRAINT\b", operation, re.I):
                     continue
-                raise ValueError("The SQL dump contains an unsupported ALTER TABLE operation")
+                raise ValueError(
+                    "The SQL dump contains an unsupported ALTER TABLE operation: "
+                    + operation[:120]
+                )
             unique = (key_match.group(1) or "").upper() == "UNIQUE"
             key_definition = operation[key_match.end():].strip()
             if key_definition.startswith("("):
@@ -663,12 +692,29 @@ def _copy_sql_dump(sql_dump: bytes, sqlite_path: Path) -> int:
         target.close()
 
 
+class _PinnedHostKeyPolicy(paramiko.MissingHostKeyPolicy):
+    def __init__(self, expected_fingerprint: str):
+        self.expected_fingerprint = expected_fingerprint.strip()
+
+    def missing_host_key(self, client, hostname, key):
+        fingerprint = "SHA256:" + base64.b64encode(
+            hashlib.sha256(key.asbytes()).digest()
+        ).decode("ascii").rstrip("=")
+        if not self.expected_fingerprint:
+            raise HostKeyVerificationError(fingerprint)
+        if not hmac.compare_digest(self.expected_fingerprint, fingerprint):
+            raise HostKeyVerificationError(fingerprint, mismatch=True)
+        client.get_host_keys().add(hostname, key.get_name(), key)
+
+
 def _connect_sftp(credentials: SFTPCredentials):
     if not all((credentials.host, credentials.user, credentials.password)):
         raise RuntimeError("Enter the SFTP host, username, and password before migrating")
     client = paramiko.SSHClient()
     client.load_system_host_keys()
-    client.set_missing_host_key_policy(paramiko.RejectPolicy())
+    client.set_missing_host_key_policy(
+        _PinnedHostKeyPolicy(credentials.host_key_fingerprint)
+    )
     try:
         client.connect(
             hostname=credentials.host,

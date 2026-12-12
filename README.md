@@ -157,15 +157,17 @@ perform them.
 To migrate data, open the owner panel and choose database migration, file
 migration, or both. For the database, upload a UTF-8 `.sql` Quick export from
 phpMyAdmin or enter the old server's MySQL login details. The SQL importer
-supports the normal phpMyAdmin `CREATE TABLE` and `INSERT` export statements.
+supports phpMyAdmin `CREATE TABLE`, `INSERT`, and common index/`AUTO_INCREMENT`
+`ALTER TABLE` statements.
 File migration uses SFTP to find `data/levels`, `data/accounts` (including
 account saves), `songs`, and `sfx` in the SFTP home or a common webroot
 directory (`public_html`, `htdocs`, `www`, or `httpdocs`); it does not require
 database credentials. Database-only migration does not require SFTP. A SQLite
 backup is created under `data/backups` before replacing database tables. The
-old server's SSH host key must be trusted by the account running this server.
-Use HTTPS to submit a SQL dump or credentials; SQL uploads are limited to
-50 MiB.
+old server's SSH host key is verified using a SHA256 fingerprint. On the first
+attempt, verify the displayed fingerprint with your hosting provider before
+entering it in the SFTP fingerprint field. Use HTTPS to submit a SQL dump,
+credentials, or fingerprint; SQL uploads are limited to 50 MiB.
 
 Raw SQLite commands are disabled by default. Enabling `ALLOW_RAW_SQL=true`
 exposes an owner-only control-panel form that can change or delete database

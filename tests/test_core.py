@@ -28,8 +28,10 @@ from gdps.captcha import (
     verify_captcha,
 )
 from gdps.migration import (
+    HostKeyVerificationError,
     MySQLCredentials,
     SFTPCredentials,
+    _PinnedHostKeyPolicy,
     _copy_database,
     _copy_sql_dump,
     _download_tree,
@@ -2680,6 +2682,45 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
 
 
 class MigrationTests(unittest.TestCase):
+    def test_sftp_unknown_host_requires_matching_sha256_fingerprint(self):
+        class Key:
+            def asbytes(self):
+                return b"host key"
+
+            def get_name(self):
+                return "ssh-ed25519"
+
+        class HostKeys:
+            def __init__(self):
+                self.added = []
+
+            def add(self, hostname, key_type, key):
+                self.added.append((hostname, key_type, key))
+
+        class Client:
+            def __init__(self):
+                self.host_keys = HostKeys()
+
+            def get_host_keys(self):
+                return self.host_keys
+
+        key = Key()
+        client = Client()
+        with self.assertRaises(HostKeyVerificationError) as caught:
+            _PinnedHostKeyPolicy("").missing_host_key(client, "old.example", key)
+        fingerprint = caught.exception.fingerprint
+        self.assertTrue(fingerprint.startswith("SHA256:"))
+        self.assertEqual(client.host_keys.added, [])
+
+        _PinnedHostKeyPolicy(fingerprint).missing_host_key(client, "old.example", key)
+        self.assertEqual(len(client.host_keys.added), 1)
+
+        with self.assertRaises(HostKeyVerificationError) as mismatch:
+            _PinnedHostKeyPolicy("SHA256:wrong").missing_host_key(
+                client, "old.example", key
+            )
+        self.assertTrue(mismatch.exception.mismatch)
+
     def test_imports_phpmyadmin_quick_sql_dump(self):
         dump = b"""-- phpMyAdmin SQL Dump
 /*!40101 SET NAMES utf8mb4 */;
@@ -2695,6 +2736,8 @@ INSERT INTO `accounts` (`accountID`, `userName`, `note`) VALUES
 ALTER TABLE `accounts`
   ADD PRIMARY KEY (`accountID`),
   ADD UNIQUE KEY `userName` (`userName`);
+ALTER TABLE `accounts` AUTO_INCREMENT = 10;
+ALTER TABLE `accounts` ENGINE=InnoDB;
 """
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "database.sqlite3"

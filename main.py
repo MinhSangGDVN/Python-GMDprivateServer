@@ -40,7 +40,12 @@ from gdps.level_reupload_api import router as level_reupload_router
 from gdps.link_api import router as link_router
 from gdps.localization import reset_request_language, set_request_language
 from gdps.interactions_api import router as interactions_router
-from gdps.migration import MySQLCredentials, SFTPCredentials, migrate
+from gdps.migration import (
+    HostKeyVerificationError,
+    MySQLCredentials,
+    SFTPCredentials,
+    migrate,
+)
 from gdps.misc_api import router as misc_router
 from gdps.maintenance_api import router as maintenance_router
 from gdps.messages_api import router as messages_router
@@ -590,8 +595,8 @@ async def control_panel(request: Request):
         <h2>Legacy data migration</h2>
         <p class="warning"><strong>Warning:</strong> This imports the selected database and
         overwrites matching levels, account saves, songs, and SFX from the old server. A SQLite
-        backup is created before database replacement. SFTP must be able to access the old server's files, and its SSH
-        host key must already be trusted by this server. Open this page over HTTPS.</p>
+        backup is created before database replacement. SFTP must be able to access the old server's
+        files. Open this page over HTTPS.</p>
         <form method="post" action="/control/migrate" enctype="multipart/form-data">
           <input type="hidden" name="csrf_token" value="{html.escape(csrf)}">
           <label><input type="checkbox" name="import_database" value="1" checked>
@@ -612,9 +617,14 @@ async def control_panel(request: Request):
           <label>SFTP port <input name="sftp_port" type="number" min="1" max="65535" value="22"></label>
           <label>SFTP username <input name="sftp_user" autocomplete="username"></label>
           <label>SFTP password <input name="sftp_password" type="password" autocomplete="new-password"></label>
+          <label>SFTP host key fingerprint
+            <input name="sftp_fingerprint" placeholder="SHA256:..." autocomplete="off">
+          </label>
           <p>Files are searched in the SFTP home, public_html, htdocs, www, or httpdocs directory.
           Uncheck either migration option to migrate only the other part. Database migration does not
           require SFTP, and file migration does not require MySQL credentials.</p>
+          <p>For an unknown host, compare the fingerprint shown after the first attempt with your
+          hosting provider before entering it here.</p>
           <label>Type OVERWRITE to proceed <input name="confirmation" required></label>
           <button type="submit">Migrate selected data</button>
         </form>
@@ -764,6 +774,7 @@ async def migrate_legacy(request: Request):
             port=sftp_port,
             user=_form_value(form, "sftp_user").strip(),
             password=_form_value(form, "sftp_password"),
+            host_key_fingerprint=_form_value(form, "sftp_fingerprint").strip(),
         )
     try:
         counts = await migrate(
@@ -775,8 +786,31 @@ async def migrate_legacy(request: Request):
             import_database=import_database,
             import_files=import_files,
         )
-    except Exception:
+    except HostKeyVerificationError as error:
+        logger.warning(
+            "SFTP host key verification failed; presented fingerprint: %s",
+            error.fingerprint,
+        )
+        message = (
+            "The SFTP host key did not match the fingerprint provided."
+            if error.mismatch
+            else "The SFTP host key is not yet trusted."
+        )
+        return _page(
+            "Verify SFTP host",
+            f"<p>{message} Presented fingerprint: "
+            f"<code>{html.escape(error.fingerprint)}</code>.</p>"
+            "<p>Verify it with your hosting provider, then enter it in the SFTP host key "
+            "fingerprint field and retry. Do not trust an unverified fingerprint.</p>",
+        )
+    except Exception as error:
         logger.exception("Legacy data migration failed")
+        if sql_dump is not None and isinstance(error, ValueError):
+            return _page(
+                "SQL import failed",
+                f"<p>{html.escape(str(error))}</p>"
+                "<p>Use a phpMyAdmin Quick export including structure and data.</p>",
+            )
         return _page(
             "Migration failed",
             "<p>The migration failed. The error was logged; review server logs and the pre-migration backup.</p>",
