@@ -1,0 +1,8 @@
+aiosqlite>=0.20,<1
+bcrypt>=4.1,<6
+cryptography>=43,<48
+fastapi>=0.115,<1
+itsdangerous>=2.2,<3
+mysql-connector-python>=9,<10
+python-dotenv>=1,<2
+uvicorn[standard]>=0.30,<1

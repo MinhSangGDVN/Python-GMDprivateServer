@@ -44,3 +44,10 @@ Temporary Items
 incl/lib/debug.php
 dashboard/incl/lang/dev/append.php
 dashboard/incl/lang/dev/append.txt
+/.env
+/.env.lock
+__pycache__/
+*.py[cod]
+/data/gdps.sqlite3*
+/data/backups/
+/data/bin/cloudflared
